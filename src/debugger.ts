@@ -1,0 +1,699 @@
+/**
+ * Zero-dependency interactive inline PowerShell Debug Adapter (`openps`) and
+ * lexer-based InlineValuesProvider.
+ * Strictly gated on `vscode.workspace.isTrusted` for both command and F5 launch.json
+ * entry points. Authenticates localhost 127.0.0.1 TCP bridge with a random per-session token.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer, type Server, type Socket } from 'node:net';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import * as vscode from 'vscode';
+import { buildDebugBootstrap, toLocalPath, toRemotePath, type PathMapping } from './core/dap';
+import { parse } from './core/parser';
+import { stripClixml } from './core/runtime';
+import { activeFolder, psFileOf, resolvePowerShellExecutable } from './launchpad';
+import type { Workspace } from './workspace';
+
+const MAX_BRIDGE_BUF_BYTES = 4 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+
+function normBpKey(p: string): string {
+  const full = resolve(p);
+  return process.platform === 'win32' ? full.toLowerCase() : full;
+}
+
+function toArray<T>(val: T | T[] | undefined | null): T[] {
+  if (Array.isArray(val)) return val;
+  return val ? [val] : [];
+}
+
+const NON_EXEC_DECL_KINDS = new Set(['FunctionDecl', 'ClassDecl', 'EnumDecl', 'UsingStmt']);
+
+/** Finds the 1-based line number of the first executable statement in `scriptPath` for `stopOnEntry`. */
+async function findFirstExecutableLine(scriptPath: string): Promise<number> {
+  try {
+    const text = await readFile(scriptPath, 'utf8');
+    const doc = parse(text, scriptPath);
+    const allStmts = doc.root.statements.length > 0
+      ? doc.root.statements
+      : (doc.root.namedBlocks[0]?.statements ?? []);
+    const firstStmt = allStmts.find((s) => !NON_EXEC_DECL_KINDS.has(s.kind)) ?? allStmts[0];
+    if (!firstStmt) return 1;
+    let line = 1;
+    for (let i = 0; i < firstStmt.start && i < text.length; i++) {
+      if (text.charCodeAt(i) === 10) line++;
+    }
+    return line;
+  } catch {
+    return 1;
+  }
+}
+
+interface DapMessage {
+  seq: number;
+  type: 'request' | 'response' | 'event';
+  command?: string;
+  event?: string;
+  request_seq?: number;
+  success?: boolean;
+  message?: string;
+  arguments?: Record<string, unknown>;
+  body?: Record<string, unknown>;
+}
+
+interface BridgeFrame {
+  name: string;
+  file?: string;
+  line?: number;
+}
+
+interface BridgeVar {
+  name: string;
+  value: string;
+  type?: string;
+  hasChildren?: boolean;
+  ref?: number;
+}
+
+class PowerShellDebugSession implements vscode.DebugAdapter {
+  private readonly sendEmitter = new vscode.EventEmitter<vscode.DebugProtocolMessage>();
+  readonly onDidSendMessage = this.sendEmitter.event;
+  private seq = 1;
+  private proc: ChildProcess | undefined;
+  private server: Server | undefined;
+  private socket: Socket | undefined;
+  private readonly openSockets = new Set<Socket>();
+  private authenticated = false;
+  private terminated = false;
+  private bridgeExitCode: number | undefined;
+  private sessionToken = '';
+  private readonly breakpoints = new Map<string, { path: string; specs: Array<{ line: number; condition?: string }> }>();
+  private pendingInitBps: Array<{ file: string; breakpoints: Array<{ line: number; condition?: string }> }> = [];
+  private pendingLaunchReq: DapMessage | undefined;
+  private configDoneReceived = false;
+  private launchStarted = false;
+  private pathMappings: PathMapping[] | undefined;
+  private handshakeTimer: NodeJS.Timeout | undefined;
+
+  private lastStack: BridgeFrame[] = [];
+  private lastLocals: BridgeVar[] = [];
+  private lastScriptVars: BridgeVar[] = [];
+  private evalCounter = 1;
+  private readonly pendingEvals = new Map<number, { req: DapMessage; timer: NodeJS.Timeout }>();
+  private readonly pendingExpands = new Map<number, { req: DapMessage; timer: NodeJS.Timeout }>();
+
+  private emit(msg: Omit<DapMessage, 'seq'>): void {
+    this.sendEmitter.fire({ ...msg, seq: this.seq++ } as vscode.DebugProtocolMessage);
+  }
+
+  private respond(req: DapMessage, body?: Record<string, unknown>, error?: string): void {
+    this.emit({
+      type: 'response',
+      request_seq: req.seq,
+      command: req.command,
+      success: !error,
+      message: error,
+      body,
+    });
+  }
+
+  private event(name: string, body?: Record<string, unknown>): void {
+    this.emit({ type: 'event', event: name, body });
+  }
+
+  private emitTerminated(): void {
+    if (this.terminated) return;
+    this.terminated = true;
+    this.event('terminated');
+  }
+
+  private sendBridge(payload: Record<string, unknown>): void {
+    if (this.socket && this.authenticated && !this.socket.destroyed) {
+      this.socket.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    }
+  }
+
+  handleMessage(raw: vscode.DebugProtocolMessage): void {
+    const req = raw as unknown as DapMessage;
+    if (req.type !== 'request') return;
+
+    switch (req.command) {
+      case 'initialize':
+        this.respond(req, {
+          supportsConfigurationDoneRequest: true,
+          supportsEvaluateForHovers: true,
+          supportsTerminateRequest: true,
+          supportsConditionalBreakpoints: true,
+        });
+        this.event('initialized');
+        return;
+
+      case 'setBreakpoints': {
+        const src = (req.arguments?.source as { path?: string } | undefined)?.path ?? '';
+        const bps = (req.arguments?.breakpoints as Array<{ line: number; condition?: string }> | undefined) ?? [];
+        const specs = bps.map((b) => ({ line: b.line, condition: b.condition }));
+        if (src) this.breakpoints.set(normBpKey(src), { path: src, specs });
+        // Forward live breakpoint updates if the debuggee is already connected
+        if (this.authenticated && src) {
+          this.sendBridge({
+            cmd: 'setBreakpoints',
+            file: toRemotePath(src, this.pathMappings),
+            breakpoints: specs,
+          });
+        }
+        this.respond(req, {
+          breakpoints: bps.map((b, i) => ({ id: i + 1, verified: true, line: b.line })),
+        });
+        return;
+      }
+
+      case 'launch':
+        this.pendingLaunchReq = req;
+        if (Array.isArray(req.arguments?.pathMappings)) {
+          this.pathMappings = req.arguments.pathMappings as PathMapping[];
+        }
+        if (this.configDoneReceived && !this.launchStarted) {
+          this.launchStarted = true;
+          const launchReq = this.pendingLaunchReq;
+          this.pendingLaunchReq = undefined;
+          void this.startLaunch(launchReq);
+        }
+        return;
+
+      case 'configurationDone':
+        this.configDoneReceived = true;
+        this.respond(req);
+        if (this.pendingLaunchReq && !this.launchStarted) {
+          this.launchStarted = true;
+          const launchReq = this.pendingLaunchReq;
+          this.pendingLaunchReq = undefined;
+          void this.startLaunch(launchReq);
+        }
+        return;
+
+      case 'threads':
+        this.respond(req, { threads: [{ id: 1, name: 'PowerShell Runspace' }] });
+        return;
+
+      case 'stackTrace': {
+        const frames = this.lastStack.map((f, idx) => ({
+          id: idx + 1,
+          name: f.name || '<script>',
+          source: f.file ? { path: toLocalPath(f.file, this.pathMappings) } : undefined,
+          line: Math.max(1, Number(f.line) || 1),
+          column: 1,
+        }));
+        this.respond(req, { stackFrames: frames, totalFrames: frames.length });
+        return;
+      }
+
+      case 'scopes':
+        this.respond(req, {
+          scopes: [
+            { name: 'Locals', variablesReference: 1, expensive: false },
+            { name: 'Script', variablesReference: 2, expensive: false },
+          ],
+        });
+        return;
+
+      case 'variables': {
+        const ref = Number(req.arguments?.variablesReference ?? 0);
+        if (ref === 1 || ref === 2) {
+          const list = ref === 1 ? this.lastLocals : this.lastScriptVars;
+          this.respond(req, {
+            variables: list.map((v) => ({
+              name: v.name,
+              value: v.value,
+              type: v.type,
+              variablesReference: Number(v.ref) || 0,
+            })),
+          });
+          return;
+        }
+        if (ref >= 100 && this.authenticated) {
+          const id = this.evalCounter++;
+          const timer = setTimeout(() => {
+            const pending = this.pendingExpands.get(id);
+            if (pending) {
+              this.pendingExpands.delete(id);
+              this.respond(pending.req, { variables: [] });
+            }
+          }, 5000);
+          this.pendingExpands.set(id, { req, timer });
+          this.sendBridge({ cmd: 'expand', id, ref });
+          return;
+        }
+        this.respond(req, { variables: [] });
+        return;
+      }
+
+      case 'evaluate': {
+        const expr = String(req.arguments?.expression ?? '').trim();
+        if (!expr || !this.authenticated) {
+          this.respond(req, undefined, 'Debugger is not paused.');
+          return;
+        }
+        const id = this.evalCounter++;
+        const timer = setTimeout(() => {
+          const pending = this.pendingEvals.get(id);
+          if (pending) {
+            this.pendingEvals.delete(id);
+            this.respond(pending.req, undefined, 'Evaluation timed out.');
+          }
+        }, 5000);
+        this.pendingEvals.set(id, { req, timer });
+        this.sendBridge({ cmd: 'eval', id, expr });
+        return;
+      }
+
+      case 'continue':
+      case 'next':
+      case 'stepIn':
+      case 'stepOut':
+        this.sendBridge({ cmd: req.command });
+        this.respond(req, { allThreadsContinued: true });
+        return;
+
+      case 'disconnect':
+      case 'terminate':
+        this.sendBridge({ cmd: 'terminate' });
+        this.cleanup();
+        this.respond(req);
+        this.emitTerminated();
+        return;
+
+      default:
+        this.respond(req);
+    }
+  }
+
+  private async startLaunch(req: DapMessage): Promise<void> {
+    try {
+      if (!vscode.workspace.isTrusted) {
+        this.respond(req, undefined, 'OpenPS cannot debug PowerShell scripts in an untrusted workspace.');
+        this.emitTerminated();
+        return;
+      }
+
+      const args = req.arguments ?? {};
+      const rawScript = String(args.script ?? '').trim();
+      if (!rawScript) {
+        this.respond(req, undefined, 'No PowerShell script specified in launch configuration.');
+        this.emitTerminated();
+        return;
+      }
+
+      const rawCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
+      const fallbackDir = activeFolder()?.uri.fsPath ?? (isAbsolute(rawScript) ? dirname(rawScript) : process.cwd());
+      const cwd = rawCwd ?? fallbackDir;
+      const script = isAbsolute(rawScript) ? rawScript : resolve(cwd, rawScript);
+      const configuredExe = typeof args.executable === 'string' && args.executable.trim() ? args.executable.trim() : undefined;
+      const scriptUri = vscode.Uri.file(script);
+      const runtimeScopeUri = vscode.workspace.getWorkspaceFolder(scriptUri)?.uri ?? vscode.Uri.file(cwd);
+      const rt = configuredExe ? { executable: configuredExe } : await resolvePowerShellExecutable(runtimeScopeUri);
+      if (!rt) {
+        this.respond(req, undefined, 'No PowerShell runtime found.');
+        this.emitTerminated();
+        return;
+      }
+
+      this.sessionToken = randomBytes(16).toString('hex');
+      this.authenticated = false;
+      this.bridgeExitCode = undefined;
+
+      this.server = createServer((sock) => {
+        this.openSockets.add(sock);
+        sock.on('error', () => {
+          this.openSockets.delete(sock);
+          try { sock.destroy(); } catch { /* ignore */ }
+        });
+        sock.on('close', () => {
+          this.openSockets.delete(sock);
+        });
+        // Only allow a single authenticated debuggee socket
+        if (this.socket && this.authenticated) {
+          sock.destroy();
+          return;
+        }
+        const decoder = new StringDecoder('utf8');
+        let buf = '';
+        sock.on('data', (chunk) => {
+          buf += decoder.write(chunk);
+          if (buf.length > MAX_BRIDGE_BUF_BYTES) {
+            sock.destroy();
+            return;
+          }
+          let nl = buf.indexOf('\n');
+          while (nl >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) this.handleBridgeEvent(sock, line);
+            nl = buf.indexOf('\n');
+          }
+        });
+      });
+
+      await new Promise<void>((res, rej) => {
+        this.server!.once('error', rej);
+        this.server!.listen(0, '127.0.0.1', () => res());
+      });
+      this.server.on('error', () => { /* keep server error handler attached after listen */ });
+
+      const addr = this.server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const mappedScript = toRemotePath(script, this.pathMappings);
+      const stopOnEntry = Boolean(args.stopOnEntry);
+      const stopOnEntryLine = stopOnEntry ? await findFirstExecutableLine(script) : undefined;
+
+      // Queue initial breakpoints to send over TCP right after `hello` (never hits Windows 32KB command-line limit)
+      const bpByFile = new Map<string, { file: string; breakpoints: Array<{ line: number; condition?: string }> }>();
+      for (const entry of this.breakpoints.values()) {
+        const mapped = toRemotePath(entry.path, this.pathMappings);
+        bpByFile.set(mapped.toLowerCase(), { file: mapped, breakpoints: [...entry.specs] });
+      }
+      if (stopOnEntry && stopOnEntryLine !== undefined) {
+        const key = mappedScript.toLowerCase();
+        const existing = bpByFile.get(key) ?? { file: mappedScript, breakpoints: [] };
+        if (!existing.breakpoints.some((b) => b.line === stopOnEntryLine)) {
+          existing.breakpoints.unshift({ line: stopOnEntryLine });
+        }
+        bpByFile.set(key, existing);
+      }
+      this.pendingInitBps = [...bpByFile.values()];
+
+      const scriptArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+
+      const bootstrap = buildDebugBootstrap({
+        port,
+        token: this.sessionToken,
+        scriptPath: mappedScript,
+        breakpoints: [],
+        args: scriptArgs,
+        stopOnEntry,
+        stopOnEntryLine,
+        deferBreakpoints: true,
+      });
+      const encoded = Buffer.from(bootstrap, 'utf16le').toString('base64');
+
+      this.handshakeTimer = setTimeout(() => {
+        if (!this.authenticated) {
+          this.event('output', { category: 'stderr', output: 'OpenPS debugger timed out waiting for PowerShell runspace handshake.\n' });
+          this.cleanup();
+          this.emitTerminated();
+        }
+      }, HANDSHAKE_TIMEOUT_MS);
+
+      const extraEnv = args.env && typeof args.env === 'object' ? (args.env as Record<string, string>) : {};
+      const outDecoder = new StringDecoder('utf8');
+      const errDecoder = new StringDecoder('utf8');
+      this.proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
+        cwd,
+        env: { ...process.env, ...extraEnv },
+        windowsHide: true,
+      });
+
+      this.proc.stdout?.on('data', (d: Buffer) => this.event('output', { category: 'stdout', output: outDecoder.write(d) }));
+      this.proc.stderr?.on('data', (d: Buffer) => {
+        const txt = stripClixml(errDecoder.write(d));
+        if (txt) this.event('output', { category: 'stderr', output: txt.endsWith('\n') ? txt : `${txt}\n` });
+      });
+      this.proc.on('exit', (code) => {
+        const remOut = outDecoder.end();
+        if (remOut) this.event('output', { category: 'stdout', output: remOut });
+        const remErr = stripClixml(errDecoder.end());
+        if (remErr) this.event('output', { category: 'stderr', output: remErr });
+        this.event('exited', { exitCode: this.bridgeExitCode ?? code ?? 0 });
+        this.cleanup();
+        this.emitTerminated();
+      });
+      this.proc.on('error', (err) => {
+        this.event('output', { category: 'stderr', output: `${err.message}\n` });
+        this.cleanup();
+        this.emitTerminated();
+      });
+
+      this.respond(req);
+    } catch (err) {
+      this.respond(req, undefined, `Failed to launch PowerShell debugger: ${String(err)}`);
+      this.cleanup();
+      this.emitTerminated();
+    }
+  }
+
+  private handleBridgeEvent(sock: Socket, jsonLine: string): void {
+    try {
+      const ev = JSON.parse(jsonLine) as {
+        event?: string;
+        token?: string;
+        reason?: string;
+        message?: string;
+        category?: string;
+        text?: string;
+        line?: number;
+        stack?: BridgeFrame | BridgeFrame[];
+        locals?: BridgeVar | BridgeVar[];
+        scriptVars?: BridgeVar | BridgeVar[];
+        children?: BridgeVar | BridgeVar[];
+        id?: number;
+        ref?: number;
+        code?: number;
+        result?: string;
+        ok?: boolean;
+      };
+
+      if (!this.authenticated) {
+        if (ev.event === 'hello' && ev.token === this.sessionToken) {
+          this.authenticated = true;
+          this.socket = sock;
+          if (this.handshakeTimer) {
+            clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = undefined;
+          }
+          // Send initial breakpoints over TCP and start execution
+          for (const bpGroup of this.pendingInitBps) {
+            this.sendBridge({ cmd: 'setBreakpoints', file: bpGroup.file, breakpoints: bpGroup.breakpoints });
+          }
+          this.pendingInitBps = [];
+          this.sendBridge({ cmd: 'start' });
+          return;
+        }
+        sock.destroy();
+        return;
+      }
+
+      if (sock !== this.socket) return;
+
+      if (ev.event === 'stopped') {
+        this.lastStack = toArray(ev.stack);
+        this.lastLocals = toArray(ev.locals);
+        this.lastScriptVars = toArray(ev.scriptVars);
+        this.event('stopped', {
+          reason: ev.reason ?? 'breakpoint',
+          threadId: 1,
+          allThreadsStopped: true,
+        });
+      } else if (ev.event === 'output' && ev.text !== undefined) {
+        const category = ev.category === 'stderr' ? 'stderr' : ev.category === 'console' ? 'console' : 'stdout';
+        this.event('output', { category, output: ev.text.endsWith('\n') ? ev.text : `${ev.text}\n` });
+      } else if (ev.event === 'exited' && typeof ev.code === 'number') {
+        this.bridgeExitCode = ev.code;
+      } else if (ev.event === 'evalResult' && typeof ev.id === 'number') {
+        const pending = this.pendingEvals.get(ev.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingEvals.delete(ev.id);
+          if (ev.ok) {
+            this.respond(pending.req, { result: ev.result ?? '', variablesReference: Number(ev.ref) || 0 });
+          } else {
+            this.respond(pending.req, undefined, ev.result ?? 'Evaluation failed');
+          }
+        }
+      } else if (ev.event === 'expandResult' && typeof ev.id === 'number') {
+        const pending = this.pendingExpands.get(ev.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingExpands.delete(ev.id);
+          const kids = toArray(ev.children);
+          this.respond(pending.req, {
+            variables: kids.map((c) => ({
+              name: c.name,
+              value: c.value,
+              type: c.type,
+              variablesReference: Number(c.ref) || 0,
+            })),
+          });
+        }
+      } else if (ev.event === 'error' && ev.message) {
+        this.event('output', { category: 'stderr', output: `[Line ${ev.line ?? 0}] ${ev.message}\n` });
+      }
+    } catch {
+      // Ignore malformed bridge line
+    }
+  }
+
+  private cleanup(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = undefined;
+    }
+    for (const p of this.pendingEvals.values()) {
+      clearTimeout(p.timer);
+      this.respond(p.req, undefined, 'Debug session ended.');
+    }
+    this.pendingEvals.clear();
+    for (const p of this.pendingExpands.values()) {
+      clearTimeout(p.timer);
+      this.respond(p.req, { variables: [] });
+    }
+    this.pendingExpands.clear();
+    if (this.proc) {
+      this.proc.removeAllListeners('exit');
+      this.proc.removeAllListeners('error');
+      try { this.proc.kill(); } catch { /* ignore */ }
+      this.proc = undefined;
+    }
+    for (const s of this.openSockets) {
+      try { s.destroy(); } catch { /* ignore */ }
+    }
+    this.openSockets.clear();
+    try { this.socket?.destroy(); } catch { /* ignore */ }
+    this.socket = undefined;
+    this.authenticated = false;
+    try { this.server?.close(); } catch { /* ignore */ }
+    this.server = undefined;
+  }
+
+  dispose(): void {
+    this.cleanup();
+    this.sendEmitter.dispose();
+  }
+}
+
+export function registerDebugger(workspace: Workspace): vscode.Disposable[] {
+  const factory = vscode.debug.registerDebugAdapterDescriptorFactory('openps', {
+    createDebugAdapterDescriptor() {
+      return new vscode.DebugAdapterInlineImplementation(new PowerShellDebugSession());
+    },
+  });
+
+  // Zero-config F5 debugging: resolve missing launch.json or active PowerShell file automatically
+  const configProvider = vscode.debug.registerDebugConfigurationProvider('openps', {
+    provideDebugConfigurations() {
+      return [{
+        type: 'openps',
+        request: 'launch',
+        name: 'PowerShell: Launch Current File',
+        script: '${file}',
+        cwd: '${workspaceFolder}',
+      }];
+    },
+    async resolveDebugConfiguration(folder, config) {
+      if (!vscode.workspace.isTrusted) {
+        void vscode.window.showWarningMessage(vscode.l10n.t('OpenPS cannot debug PowerShell scripts in an untrusted workspace.'));
+        return undefined;
+      }
+      if (!config.type && !config.request && !config.name) {
+        const uri = psFileOf();
+        if (!uri) {
+          void vscode.window.showInformationMessage(vscode.l10n.t('Open a PowerShell file to debug it.'));
+          return undefined;
+        }
+        config.type = 'openps';
+        config.request = 'launch';
+        config.name = `Debug ${uri.fsPath.split(/[\\/]/).pop() ?? 'script.ps1'}`;
+        config.script = uri.fsPath;
+        config.cwd = folder?.uri.fsPath ?? activeFolder()?.uri.fsPath;
+      }
+      if (!config.script) {
+        const uri = psFileOf();
+        if (uri) config.script = uri.fsPath;
+      }
+      // Auto-save dirty PowerShell editors before launching so breakpoints match disk lines
+      const activeDoc = vscode.window.activeTextEditor?.document;
+      if (activeDoc && activeDoc.languageId === 'powershell' && activeDoc.isDirty) {
+        await activeDoc.save();
+      }
+      return config;
+    },
+  });
+
+  // O(log T) InlineValuesProvider reusing cached parsed tokens (zero re-lexing per step)
+  const inlineValues = vscode.languages.registerInlineValuesProvider(
+    { language: 'powershell' },
+    {
+      provideInlineValues(document, viewPort, context) {
+        const out: vscode.InlineValue[] = [];
+        const startLine = Math.max(0, viewPort.start.line);
+        const endLine = Math.min(viewPort.end.line, context.stoppedLocation.end.line, document.lineCount - 1);
+        if (endLine < startLine) return out;
+        const open = workspace.doc(document);
+        const tokens = open.doc.tokens;
+        const rangeStart = workspace.offsetOf(open, new vscode.Position(startLine, 0));
+        const rangeEnd = workspace.offsetOf(open, document.lineAt(endLine).range.end);
+
+        // Binary search first token whose end > rangeStart
+        let lo = 0;
+        let hi = tokens.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (tokens[mid].end <= rangeStart) lo = mid + 1;
+          else hi = mid;
+        }
+
+        const seen = new Set<string>();
+        for (let i = lo; i < tokens.length; i++) {
+          const tok = tokens[i];
+          if (tok.start >= rangeEnd) break;
+          if (tok.kind !== 'variable') continue;
+          let body = tok.text.slice(1);
+          if (body.startsWith('{') && body.endsWith('}')) body = body.slice(1, -1);
+          if (!body || body.includes(':')) continue;
+          const varName = `$${body}`;
+          const lower = varName.toLowerCase();
+          if (lower === '$true' || lower === '$false' || lower === '$null' || lower === '$_' || lower === '$psitem' || seen.has(lower)) {
+            continue;
+          }
+          seen.add(lower);
+          const range = workspace.rangeOf(open, { start: tok.start, end: Math.min(rangeEnd, tok.end) });
+          out.push(new vscode.InlineValueVariableLookup(range, varName, false));
+        }
+        return out;
+      },
+    },
+  );
+
+  const debugFileCmd = vscode.commands.registerCommand('openps.debugFile', async (resource?: vscode.Uri) => {
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage(vscode.l10n.t('OpenPS cannot debug PowerShell scripts in an untrusted workspace.'));
+      return;
+    }
+    const uri = psFileOf(resource);
+    if (!uri) {
+      void vscode.window.showInformationMessage(vscode.l10n.t('Open a PowerShell file to debug it.'));
+      return;
+    }
+    if (/\.ps[dm]1$/i.test(uri.fsPath)) {
+      void vscode.window.showWarningMessage(
+        vscode.l10n.t('Debug a runnable .ps1 script that imports or calls this module instead of launching {0} directly.', uri.fsPath.split(/[\\/]/).pop() ?? uri.fsPath),
+      );
+      return;
+    }
+    const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+    if (openDoc?.isDirty) {
+      await openDoc.save();
+    }
+    const folder = vscode.workspace.getWorkspaceFolder(uri) ?? activeFolder();
+    await vscode.debug.startDebugging(folder, {
+      type: 'openps',
+      request: 'launch',
+      name: `Debug ${uri.fsPath.split(/[\\/]/).pop() ?? 'script.ps1'}`,
+      script: uri.fsPath,
+      cwd: folder?.uri.fsPath,
+    });
+  });
+
+  return [factory, configProvider, inlineValues, debugFileCmd];
+}

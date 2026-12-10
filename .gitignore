@@ -1,0 +1,12 @@
+node_modules/
+out/
+dist/
+coverage/
+.vscode-test/
+*.vsix
+*.log
+.env
+.DS_Store
+Thumbs.db
+security-results/
+.security-scan/

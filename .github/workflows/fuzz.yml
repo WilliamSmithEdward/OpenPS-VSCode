@@ -1,0 +1,53 @@
+name: Fuzz
+
+# Property-based fuzzing, with fast-check, of the readers that take text and
+# bytes OpenPS does not control: the PowerShell lexer, parser, formatter,
+# compile and version checkers, comment-based help parser, glob matcher, and
+# PSScriptAnalyzer JSON output parser (src/core/parsers.properties.test.ts).
+# The unit tests run those properties on every change; this runs them at twenty
+# thousand when the engine changes and two hundred thousand daily. A failure
+# prints the smallest input that breaks the property, which becomes an example
+# in that reader's tests with the fix. This is not a required check, so a
+# finding in code a pull request did not touch does not block it.
+
+on:
+  push:
+    branches: [main]
+    paths: [src/core/**, package-lock.json, .github/workflows/fuzz.yml]
+  pull_request:
+    paths: [src/core/**, package-lock.json, .github/workflows/fuzz.yml]
+  schedule:
+    - cron: '31 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older runs. A push to main waits
+# for the run before it, and only the newest waiting run starts.
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  properties:
+    name: Parser properties
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.23.2'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Run the parser properties
+        env:
+          OPENPS_PROPERTY_RUNS: ${{ github.event_name == 'schedule' && '200000' || '20000' }}
+        run: npx vitest run src/core/parsers.properties.test.ts

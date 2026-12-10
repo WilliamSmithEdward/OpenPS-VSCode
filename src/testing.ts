@@ -1,0 +1,740 @@
+/**
+ * VS Code Testing API controller for Pester v4/v5.
+ * Statically discovers Describe/Context/It blocks from the AST without executing PowerShell;
+ * executes Pester only on explicit user run requests in trusted workspaces.
+ * Supports targeted block runs (`$cfg.Filter.FullName`), inline CodeLens `Run | Debug`,
+ * Pester v4 fallback, strict verbosity allowlist, and per-line JaCoCo coverage gutters.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import * as vscode from 'vscode';
+import {
+  discoverPesterTests,
+  isPesterTestFile,
+  parseJaCoCoXml,
+  parsePesterXml,
+  type CoverageLine,
+  type PesterTestNode,
+} from './core/pester';
+import { escapePsSingle, stripClixml } from './core/runtime';
+import { activeFolder, resolvePowerShellExecutable } from './launchpad';
+import type { Workspace } from './workspace';
+
+const VALID_VERBOSITY = new Set(['None', 'Normal', 'Detailed', 'Diagnostic']);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildTemplateRegex(template: string): RegExp | undefined {
+  if (!/<[^<>]+>/.test(template)) return undefined;
+  const parts = template.split(/<[^<>]+>/g).map(escapeRegExp);
+  return new RegExp(`^${parts.join('.+')}$`, 'i');
+}
+
+export interface TestingController {
+  disposables: vscode.Disposable[];
+  ready: Promise<void>;
+  testCount(): number;
+}
+
+function psQuote(s: string): string {
+  return `'${escapePsSingle(s)}'`;
+}
+
+export function registerTesting(workspace: Workspace): TestingController {
+  const ctrl = vscode.tests.createTestController('openps.tests', vscode.l10n.t('OpenPS Pester Tests'));
+  const nodeFullNames = new Map<string, string>();
+  const nodeLines = new Map<string, { file: string; line: number }>();
+  const detailedCoverage = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
+  const activeProcs = new Set<ChildProcess>();
+  const debugTempFiles = new Set<string>();
+  const debugSubs = new Set<vscode.Disposable>();
+  let totalTests = 0;
+  let syncTimer: NodeJS.Timeout | undefined;
+  const pendingUris = new Set<string>();
+  let fullResyncNeeded = true;
+  let activePopulate: Promise<void> | undefined;
+  let populateAgain = false;
+
+  const pruneFileMeta = (uriStr: string) => {
+    const prefix = `${uriStr}::`;
+    for (const key of [...nodeFullNames.keys()]) {
+      if (key.startsWith(prefix)) nodeFullNames.delete(key);
+    }
+    for (const key of [...nodeLines.keys()]) {
+      if (key.startsWith(prefix)) nodeLines.delete(key);
+    }
+  };
+
+  const updateTestFile = async (uriStr: string): Promise<void> => {
+    pruneFileMeta(uriStr);
+    const uri = vscode.Uri.parse(uriStr);
+    if (uri.scheme !== 'file' || !isPesterTestFile(uri.fsPath) || !workspace.index.files.has(uriStr)) {
+      ctrl.items.delete(uriStr);
+      return;
+    }
+    const open = await workspace.getDocByUri(uriStr);
+    if (!open) {
+      ctrl.items.delete(uriStr);
+      return;
+    }
+    const nodes = discoverPesterTests(open.doc);
+    if (nodes.length === 0) {
+      ctrl.items.delete(uriStr);
+      return;
+    }
+
+    const fileItem = ctrl.createTestItem(uriStr, basename(uri.fsPath), uri);
+    const addNodes = (parent: vscode.TestItem, list: PesterTestNode[]) => {
+      for (const n of list) {
+        const itemId = `${uriStr}::${n.id}`;
+        const item = ctrl.createTestItem(itemId, n.name, uri);
+        const range = workspace.rangeOf(open, n.span);
+        item.range = range;
+        nodeFullNames.set(itemId, n.fullName);
+        nodeLines.set(itemId, { file: uri.fsPath, line: range.start.line + 1 });
+        addNodes(item, n.children);
+        parent.children.add(item);
+      }
+    };
+    addNodes(fileItem, nodes);
+    ctrl.items.add(fileItem);
+  };
+
+  const recount = () => {
+    let count = 0;
+    const countLeaves = (item: vscode.TestItem) => {
+      if (item.children.size === 0) count++;
+      else item.children.forEach((c) => countLeaves(c));
+    };
+    ctrl.items.forEach((fileItem) => {
+      fileItem.children.forEach((c) => countLeaves(c));
+    });
+    totalTests = count;
+  };
+
+  const runPopulateOnce = async () => {
+    workspace.flush();
+    if (fullResyncNeeded) {
+      fullResyncNeeded = false;
+      pendingUris.clear();
+      nodeFullNames.clear();
+      nodeLines.clear();
+      const nextFileIds = new Set<string>();
+      for (const [uriStr, info] of workspace.index.files) {
+        if (info.isStub) continue;
+        const uri = vscode.Uri.parse(uriStr);
+        if (uri.scheme !== 'file' || !isPesterTestFile(uri.fsPath)) continue;
+        nextFileIds.add(uriStr);
+        await updateTestFile(uriStr);
+      }
+      const existing: string[] = [];
+      ctrl.items.forEach((it) => existing.push(it.id));
+      for (const id of existing) {
+        if (!nextFileIds.has(id)) ctrl.items.delete(id);
+      }
+    } else if (pendingUris.size > 0) {
+      const batch = [...pendingUris];
+      pendingUris.clear();
+      for (const uriStr of batch) {
+        await updateTestFile(uriStr);
+      }
+    }
+    recount();
+  };
+
+  const populate = async (): Promise<void> => {
+    if (activePopulate) {
+      populateAgain = true;
+      return activePopulate;
+    }
+    activePopulate = (async () => {
+      do {
+        populateAgain = false;
+        await runPopulateOnce();
+      } while (populateAgain);
+    })();
+    try {
+      await activePopulate;
+    } finally {
+      activePopulate = undefined;
+    }
+  };
+
+  ctrl.refreshHandler = async () => {
+    fullResyncNeeded = true;
+    await populate();
+  };
+
+  const scheduleSync = (uriStr?: string) => {
+    if (uriStr) {
+      const u = vscode.Uri.parse(uriStr);
+      if (u.scheme !== 'file' || !isPesterTestFile(u.fsPath)) return;
+      pendingUris.add(uriStr);
+    } else {
+      fullResyncNeeded = true;
+    }
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => { void populate(); }, 250);
+  };
+
+  const ready = workspace.ready.then(() => populate());
+
+  const findTestItemById = (id: string): vscode.TestItem | undefined => {
+    let hit: vscode.TestItem | undefined;
+    const search = (col: vscode.TestItemCollection) => {
+      col.forEach((it) => {
+        if (hit) return;
+        if (it.id === id) { hit = it; return; }
+        search(it.children);
+      });
+    };
+    search(ctrl.items);
+    return hit;
+  };
+
+  const buildPesterScript = (
+    targetFiles: string[],
+    filterLines: string[],
+    filterFullNames: string[],
+    xmlOut: string,
+    covOut: string | undefined,
+    verbosity: string,
+    customCommand: string,
+  ): string => {
+    const paths = targetFiles.length > 0 ? targetFiles.map(psQuote).join(', ') : "'.'";
+    // Prefer exact `$cfg.Filter.Line` (works for names with wildcards, brackets, or -ForEach templates!)
+    const filterStmt = filterLines.length > 0
+      ? `$cfg.Filter.Line = @(${filterLines.map(psQuote).join(', ')})`
+      : filterFullNames.length > 0
+        ? `$cfg.Filter.FullName = @(${filterFullNames.map((n) => psQuote(`*${n}*`)).join(', ')})`
+        : '';
+    // Strictly quote custom Pester command with call operator `&` to prevent command injection
+    const invokeV5 = customCommand
+      ? `& ${psQuote(customCommand)} -Configuration $cfg`
+      : `Invoke-Pester -Configuration $cfg`;
+    const v4TestName = filterFullNames.length > 0
+      ? ` -TestName @(${filterFullNames.map((n) => psQuote(`*${n}*`)).join(', ')})`
+      : '';
+    const invokeV4 = customCommand
+      ? `& ${psQuote(customCommand)} -Script @(${paths})${v4TestName} -OutputFormat NUnitXml -OutputFile ${psQuote(xmlOut)}`
+      : `Invoke-Pester -Script @(${paths})${v4TestName} -OutputFormat NUnitXml -OutputFile ${psQuote(xmlOut)}`;
+
+    const v5Lines = [
+      `$cfg = New-PesterConfiguration`,
+      `$cfg.Run.Path = @(${paths})`,
+      `$cfg.Output.Verbosity = ${psQuote(verbosity)}`,
+      `$cfg.TestResult.Enabled = $true`,
+      `$cfg.TestResult.OutputFormat = 'NUnitXml'`,
+      `$cfg.TestResult.OutputPath = ${psQuote(xmlOut)}`,
+      ...(filterStmt ? [filterStmt] : []),
+      ...(covOut ? [
+        `$cfg.CodeCoverage.Enabled = $true`,
+        `$cfg.CodeCoverage.OutputFormat = 'JaCoCo'`,
+        `$cfg.CodeCoverage.OutputPath = ${psQuote(covOut)}`,
+      ] : []),
+      invokeV5,
+    ];
+    return [
+      `$ProgressPreference = 'SilentlyContinue'`,
+      `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`,
+      `try { [Console]::OutputEncoding = $OutputEncoding } catch {}`,
+      `if (Get-Command New-PesterConfiguration -ErrorAction SilentlyContinue) {`,
+      ...v5Lines.map((l) => `    ${l}`),
+      `} elseif (Get-Command Invoke-Pester -ErrorAction SilentlyContinue) {`,
+      `    ${invokeV4}`,
+      `} else {`,
+      `    Write-Error 'Pester module is not installed. Run: Install-Module Pester -Scope CurrentUser'`,
+      `}`,
+    ].join('\n');
+  };
+
+  const saveDirtyPowerShellDocs = async (): Promise<void> => {
+    for (const d of vscode.workspace.textDocuments) {
+      if (d.languageId === 'powershell' && d.isDirty && d.uri.scheme === 'file') {
+        await d.save();
+      }
+    }
+  };
+
+  const runPester = async (request: vscode.TestRunRequest, token: vscode.CancellationToken, withCoverage: boolean) => {
+    const run = ctrl.createTestRun(request);
+    if (!vscode.workspace.isTrusted) {
+      run.appendOutput('OpenPS cannot run Pester tests in an untrusted workspace.\r\n');
+      run.end();
+      return;
+    }
+
+    await saveDirtyPowerShellDocs();
+    if (token.isCancellationRequested || run.token.isCancellationRequested) {
+      run.end();
+      return;
+    }
+
+    const excludedIds = new Set<string>((request.exclude ?? []).map((e) => e.id));
+    const targetFiles = new Set<string>();
+    const includedLeaves: vscode.TestItem[] = [];
+    const leafByFullName = new Map<string, vscode.TestItem[]>();
+    const leafByLabel = new Map<string, vscode.TestItem[]>();
+    const templateMatchers: Array<{ re: RegExp; item: vscode.TestItem }> = [];
+    let firstTargetUri: vscode.Uri | undefined;
+
+    const collect = (item: vscode.TestItem) => {
+      if (excludedIds.has(item.id)) return;
+      if (item.uri) {
+        if (!firstTargetUri) firstTargetUri = item.uri;
+        targetFiles.add(item.uri.fsPath);
+      }
+      if (item.children.size === 0) {
+        includedLeaves.push(item);
+        const fn = nodeFullNames.get(item.id);
+        if (fn) {
+          const fk = fn.toLowerCase();
+          const list = leafByFullName.get(fk);
+          if (list) list.push(item);
+          else leafByFullName.set(fk, [item]);
+          const tre = buildTemplateRegex(fn);
+          if (tre) templateMatchers.push({ re: tre, item });
+        }
+        const lk = item.label.toLowerCase();
+        const arr = leafByLabel.get(lk);
+        if (arr) arr.push(item);
+        else leafByLabel.set(lk, [item]);
+        run.started(item);
+      } else {
+        item.children.forEach((c) => collect(c));
+      }
+    };
+
+    const filterLines: string[] = [];
+    const filterFullNames: string[] = [];
+    const hasExcludes = excludedIds.size > 0;
+    const hasFileInclude = Boolean(request.include?.some((it) => !nodeLines.has(it.id)));
+    const hasBlockInclude = Boolean(request.include?.some((it) => nodeLines.has(it.id)));
+    const expandToLeafLines = hasExcludes || (hasFileInclude && hasBlockInclude);
+
+    if (request.include && request.include.length > 0) {
+      for (const it of request.include) {
+        if (excludedIds.has(it.id)) continue;
+        if (!expandToLeafLines) {
+          const loc = nodeLines.get(it.id);
+          if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+          const fn = nodeFullNames.get(it.id);
+          if (fn) filterFullNames.push(fn);
+        }
+        collect(it);
+      }
+    } else {
+      ctrl.items.forEach((it) => collect(it));
+    }
+
+    if (expandToLeafLines) {
+      for (const leaf of includedLeaves) {
+        const loc = nodeLines.get(leaf.id);
+        if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+      }
+    }
+
+    if (targetFiles.size === 0 || token.isCancellationRequested || run.token.isCancellationRequested) {
+      run.end();
+      return;
+    }
+
+    const targetFolder = (firstTargetUri ? vscode.workspace.getWorkspaceFolder(firstTargetUri) : undefined) ?? activeFolder();
+    const rt = await resolvePowerShellExecutable(firstTargetUri ?? targetFolder?.uri);
+    if (!rt) {
+      run.appendOutput('No PowerShell runtime found.\r\n');
+      run.end();
+      return;
+    }
+
+    const runId = randomUUID();
+    const xmlOut = join(tmpdir(), `openps-pester-${runId}.xml`);
+    const covOut = withCoverage ? join(tmpdir(), `openps-cov-${runId}.xml`) : undefined;
+    const runnerScriptPath = join(tmpdir(), `openps-pester-run-${runId}.ps1`);
+
+    const cfg = vscode.workspace.getConfiguration('openps', firstTargetUri ?? targetFolder?.uri);
+    const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
+    // Strictly allowlist verbosity to prevent PowerShell command injection
+    const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
+    const customCmd = cfg.get<string>('pester.command', '').trim();
+
+    const script = buildPesterScript([...targetFiles], filterLines, filterFullNames, xmlOut, covOut, verbosity, customCmd);
+    // Run via temporary -File script so large test suites never hit Windows's 32KB -EncodedCommand limit
+    await writeFile(runnerScriptPath, script, 'utf8');
+
+    let stderrSummary = '';
+    try {
+      await new Promise<void>((resolveRun) => {
+        const outDec = new StringDecoder('utf8');
+        const errDec = new StringDecoder('utf8');
+        const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-File', runnerScriptPath], {
+          cwd: targetFolder?.uri.fsPath,
+          windowsHide: true,
+        });
+        activeProcs.add(proc);
+        const killProc = () => {
+          try { proc.kill(); } catch { /* ignore */ }
+        };
+        const cancelSub1 = token.onCancellationRequested(killProc);
+        const cancelSub2 = run.token.onCancellationRequested(killProc);
+        const done = () => {
+          const remOut = outDec.end();
+          if (remOut) run.appendOutput(remOut.replace(/\r?\n/g, '\r\n'));
+          const remErr = stripClixml(errDec.end());
+          if (remErr) {
+            if (stderrSummary.length < 512) stderrSummary += remErr;
+            run.appendOutput(remErr.replace(/\r?\n/g, '\r\n'));
+          }
+          cancelSub1.dispose();
+          cancelSub2.dispose();
+          activeProcs.delete(proc);
+          resolveRun();
+        };
+        proc.stdout?.on('data', (d: Buffer) => run.appendOutput(outDec.write(d).replace(/\r?\n/g, '\r\n')));
+        proc.stderr?.on('data', (d: Buffer) => {
+          const txt = stripClixml(errDec.write(d));
+          if (stderrSummary.length < 512) stderrSummary += txt;
+          if (txt) run.appendOutput(txt.replace(/\r?\n/g, '\r\n'));
+        });
+        proc.on('close', done);
+        proc.on('error', (err) => {
+          stderrSummary += err.message;
+          run.appendOutput(`${err.message}\r\n`);
+          done();
+        });
+      });
+    } finally {
+      await unlink(runnerScriptPath).catch(() => undefined);
+    }
+
+    const pickByFile = (candidates: vscode.TestItem[], caseFile?: string): vscode.TestItem | undefined => {
+      if (candidates.length === 1) return candidates[0];
+      if (caseFile) {
+        const normCase = resolve(caseFile).toLowerCase();
+        const byFile = candidates.find((it) => it.uri && resolve(it.uri.fsPath).toLowerCase() === normCase);
+        if (byFile) return byFile;
+      }
+      return candidates[0];
+    };
+
+    try {
+      const xml = await readFile(xmlOut, 'utf8');
+      const cases = parsePesterXml(xml);
+      // Aggregate multi-case (-ForEach / -TestCases) outcomes per TestItem so a passing iteration never overwrites a failure
+      const byItem = new Map<vscode.TestItem, {
+        durationMs: number;
+        failures: vscode.TestMessage[];
+        anyPassed: boolean;
+        anySkipped: boolean;
+      }>();
+
+      for (const c of cases) {
+        const fullName = c.fullName ?? c.name;
+        const fnKey = fullName.toLowerCase();
+        let matched: vscode.TestItem | undefined;
+        const exact = leafByFullName.get(fnKey);
+        if (exact) matched = pickByFile(exact, c.file);
+        if (!matched) {
+          for (const [k, items] of leafByFullName) {
+            if (fnKey.endsWith(`.${k}`) || k.endsWith(`.${fnKey}`)) {
+              matched = pickByFile(items, c.file);
+              break;
+            }
+          }
+        }
+        if (!matched && templateMatchers.length > 0) {
+          const hits = templateMatchers.filter((m) => m.re.test(fullName) || m.re.test(c.name)).map((m) => m.item);
+          if (hits.length > 0) matched = pickByFile(hits, c.file);
+        }
+        if (!matched) {
+          const candidates = leafByLabel.get(c.name.toLowerCase());
+          if (candidates && candidates.length > 0) {
+            matched = candidates.length === 1 ? candidates[0] : (c.file ? pickByFile(candidates, c.file) : undefined);
+          }
+        }
+        if (!matched) continue;
+
+        let agg = byItem.get(matched);
+        if (!agg) {
+          agg = { durationMs: 0, failures: [], anyPassed: false, anySkipped: false };
+          byItem.set(matched, agg);
+        }
+        agg.durationMs += c.durationMs;
+        if (c.skipped) {
+          agg.anySkipped = true;
+        } else if (c.passed) {
+          agg.anyPassed = true;
+        } else {
+          const text = c.message ?? 'Test failed';
+          const msg = c.expected !== undefined && c.actual !== undefined
+            ? vscode.TestMessage.diff(text, c.expected, c.actual)
+            : new vscode.TestMessage(text);
+          if (c.file && c.line) {
+            msg.location = new vscode.Location(vscode.Uri.file(c.file), new vscode.Position(Math.max(0, c.line - 1), 0));
+          } else if (matched.uri && matched.range) {
+            msg.location = new vscode.Location(matched.uri, matched.range);
+          }
+          agg.failures.push(msg);
+        }
+      }
+
+      for (const [item, agg] of byItem) {
+        if (agg.failures.length > 0) {
+          run.failed(item, agg.failures, agg.durationMs);
+        } else if (agg.anyPassed) {
+          run.passed(item, agg.durationMs);
+        } else if (agg.anySkipped) {
+          run.skipped(item);
+        }
+      }
+    } catch {
+      // No XML output emitted: surface error on started items when not cancelled so Test Explorer doesn't hang
+      if (!token.isCancellationRequested && !run.token.isCancellationRequested) {
+        const errMsg = new vscode.TestMessage(
+          stderrSummary.trim() || vscode.l10n.t('Pester did not produce test results. Ensure the Pester module is installed.'),
+        );
+        for (const leaf of includedLeaves) {
+          run.errored(leaf, errMsg);
+        }
+      }
+    } finally {
+      await unlink(xmlOut).catch(() => undefined);
+    }
+
+    if (withCoverage && covOut) {
+      try {
+        const covXml = await readFile(covOut, 'utf8');
+        const byFile = parseJaCoCoXml(covXml);
+        for (const [fileName, lines] of byFile) {
+          let fileUri: vscode.Uri | undefined;
+          if (isAbsolute(fileName) && existsSync(fileName)) {
+            fileUri = vscode.Uri.file(fileName);
+          } else if (targetFolder) {
+            const relFull = resolve(targetFolder.uri.fsPath, fileName);
+            if (existsSync(relFull)) fileUri = vscode.Uri.file(relFull);
+          }
+          if (!fileUri) {
+            const normGlob = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
+            let found = await vscode.workspace.findFiles(`**/${normGlob}`, '**/node_modules/**', 1);
+            if (found.length === 0 && normGlob.includes('/')) {
+              found = await vscode.workspace.findFiles(`**/${basename(normGlob)}`, '**/node_modules/**', 1);
+            }
+            if (found.length > 0) fileUri = found[0];
+          }
+          if (!fileUri) continue;
+          const covered = lines.filter((l: CoverageLine) => l.hits > 0).length;
+          const fc = new vscode.FileCoverage(fileUri, new vscode.TestCoverageCount(covered, lines.length));
+          // `parseJaCoCoXml` already emits 0-based `l.line`; do NOT subtract 1 again.
+          const details = lines.map((l: CoverageLine) =>
+            new vscode.StatementCoverage(l.hits, new vscode.Position(Math.max(0, l.line), 0)),
+          );
+          detailedCoverage.set(fc, details);
+          run.addCoverage(fc);
+        }
+      } catch {
+        // Ignore missing coverage file
+      } finally {
+        await unlink(covOut).catch(() => undefined);
+      }
+    }
+
+    run.end();
+  };
+
+  const debugPesterItems = async (items: readonly vscode.TestItem[], exclude?: readonly vscode.TestItem[]) => {
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage(vscode.l10n.t('OpenPS cannot debug Pester tests in an untrusted workspace.'));
+      return;
+    }
+    await saveDirtyPowerShellDocs();
+
+    const excludedIds = new Set<string>((exclude ?? []).map((e) => e.id));
+    const targetFiles = new Set<string>();
+    const includedLeaves: vscode.TestItem[] = [];
+    const filterLines: string[] = [];
+    const filters: string[] = [];
+    let firstUri: vscode.Uri | undefined;
+
+    const collectDbg = (item: vscode.TestItem) => {
+      if (excludedIds.has(item.id)) return;
+      if (item.uri) {
+        if (!firstUri) firstUri = item.uri;
+        targetFiles.add(item.uri.fsPath);
+      }
+      if (item.children.size === 0) {
+        includedLeaves.push(item);
+      } else {
+        item.children.forEach((c) => collectDbg(c));
+      }
+    };
+
+    const hasExcludes = excludedIds.size > 0;
+    const hasFileInclude = items.some((it) => !nodeLines.has(it.id));
+    const hasBlockInclude = items.some((it) => nodeLines.has(it.id));
+    const expandToLeaves = hasExcludes || (hasFileInclude && hasBlockInclude);
+
+    for (const it of items) {
+      if (excludedIds.has(it.id)) continue;
+      if (!expandToLeaves) {
+        const loc = nodeLines.get(it.id);
+        if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+        const fn = nodeFullNames.get(it.id);
+        if (fn) filters.push(fn);
+      }
+      collectDbg(it);
+    }
+    if (expandToLeaves) {
+      for (const leaf of includedLeaves) {
+        const loc = nodeLines.get(leaf.id);
+        if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+      }
+    }
+    if (targetFiles.size === 0) return;
+
+    const folder = (firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : undefined) ?? activeFolder();
+    const cfg = vscode.workspace.getConfiguration('openps', firstUri ?? folder?.uri);
+    const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
+    const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
+    const customCmd = cfg.get<string>('pester.command', '').trim();
+
+    const runnerPath = join(tmpdir(), `openps-debug-pester-${randomUUID()}.ps1`);
+    const paths = [...targetFiles].map(psQuote).join(', ');
+    const filterStmt = filterLines.length > 0
+      ? `$cfg.Filter.Line = @(${filterLines.map(psQuote).join(', ')})`
+      : filters.length > 0
+        ? `$cfg.Filter.FullName = @(${filters.map((f) => psQuote(`*${f}*`)).join(', ')})`
+        : '';
+    const invokeV5 = customCmd ? `& ${psQuote(customCmd)} -Configuration $cfg` : `Invoke-Pester -Configuration $cfg`;
+    const invokeV4 = customCmd ? `& ${psQuote(customCmd)} -Script @(${paths})` : `Invoke-Pester -Script @(${paths})`;
+    const runnerSrc = [
+      `$ProgressPreference = 'SilentlyContinue'`,
+      `if (Get-Command New-PesterConfiguration -ErrorAction SilentlyContinue) {`,
+      `    $cfg = New-PesterConfiguration`,
+      `    $cfg.Run.Path = @(${paths})`,
+      `    $cfg.Output.Verbosity = ${psQuote(verbosity)}`,
+      ...(filterStmt ? [`    ${filterStmt}`] : []),
+      `    ${invokeV5}`,
+      `} else {`,
+      `    ${invokeV4}`,
+      `}`,
+    ].join('\n');
+    await writeFile(runnerPath, runnerSrc, 'utf8');
+    debugTempFiles.add(runnerPath);
+
+    const sessionName = `Debug Pester Tests (${randomUUID().slice(0, 6)})`;
+    const cleanupRunner = () => {
+      debugTempFiles.delete(runnerPath);
+      void unlink(runnerPath).catch(() => undefined);
+    };
+    const sub = vscode.debug.onDidTerminateDebugSession((session) => {
+      if (session.name !== sessionName) return;
+      sub.dispose();
+      debugSubs.delete(sub);
+      cleanupRunner();
+    });
+    debugSubs.add(sub);
+    try {
+      const started = await vscode.debug.startDebugging(folder, {
+        type: 'openps',
+        request: 'launch',
+        name: sessionName,
+        script: runnerPath,
+        cwd: folder?.uri.fsPath,
+      });
+      if (!started) {
+        sub.dispose();
+        debugSubs.delete(sub);
+        cleanupRunner();
+      }
+    } catch {
+      sub.dispose();
+      debugSubs.delete(sub);
+      cleanupRunner();
+    }
+  };
+
+  const runProfile = ctrl.createRunProfile(
+    vscode.l10n.t('Run Pester Tests'),
+    vscode.TestRunProfileKind.Run,
+    (req, tok) => runPester(req, tok, false),
+    true,
+  );
+
+  const covProfile = ctrl.createRunProfile(
+    vscode.l10n.t('Run with Coverage'),
+    vscode.TestRunProfileKind.Coverage,
+    (req, tok) => runPester(req, tok, true),
+    false,
+  );
+  covProfile.loadDetailedCoverage = async (_run, fc) => detailedCoverage.get(fc) ?? [];
+
+  const debugProfile = ctrl.createRunProfile(
+    vscode.l10n.t('Debug Pester Tests'),
+    vscode.TestRunProfileKind.Debug,
+    async (req) => {
+      const items: vscode.TestItem[] = [];
+      if (req.include && req.include.length > 0) {
+        items.push(...req.include);
+      } else {
+        ctrl.items.forEach((it) => items.push(it));
+      }
+      await debugPesterItems(items, req.exclude);
+    },
+    false,
+  );
+
+  // Command invoked by inline Pester `Run | Debug` CodeLenses
+  const runNodeCmd = vscode.commands.registerCommand(
+    'openps.runPesterNode',
+    async (arg?: { uri: string; id: string; debug?: boolean }) => {
+      if (!arg) return;
+      await populate();
+      const item = findTestItemById(arg.id) ?? findTestItemById(arg.uri);
+      if (!item) return;
+      if (arg.debug) {
+        await debugPesterItems([item]);
+      } else {
+        const cts = new vscode.CancellationTokenSource();
+        try {
+          await runPester(new vscode.TestRunRequest([item]), cts.token, false);
+        } finally {
+          cts.dispose();
+        }
+      }
+    },
+  );
+
+  return {
+    ready,
+    testCount: () => totalTests,
+    disposables: [
+      ctrl,
+      runProfile,
+      covProfile,
+      debugProfile,
+      runNodeCmd,
+      workspace.onDidChangeDoc((uriStr) => scheduleSync(uriStr)),
+      workspace.onDidChangeIndex(() => scheduleSync()),
+      new vscode.Disposable(() => {
+        if (syncTimer) clearTimeout(syncTimer);
+        for (const p of activeProcs) {
+          try { p.kill(); } catch { /* ignore */ }
+        }
+        activeProcs.clear();
+        for (const sub of debugSubs) sub.dispose();
+        debugSubs.clear();
+        for (const tmp of debugTempFiles) {
+          void unlink(tmp).catch(() => undefined);
+        }
+        debugTempFiles.clear();
+      }),
+    ],
+  };
+}

@@ -1,0 +1,1077 @@
+{
+  "name": "openps",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "WilliamSmithE",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WilliamSmithEdward/OpenPS-VSCode"
+  },
+  "bugs": {
+    "url": "https://github.com/WilliamSmithEdward/OpenPS-VSCode/issues"
+  },
+  "homepage": "https://github.com/WilliamSmithEdward/OpenPS-VSCode#readme",
+  "private": true,
+  "icon": "assets/openps.png",
+  "galleryBanner": {
+    "color": "#0B3A8C",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Debuggers",
+    "Testing"
+  ],
+  "keywords": [
+    "powershell",
+    "pwsh",
+    "ps1",
+    "psm1",
+    "psd1",
+    "pester",
+    "intellisense",
+    "refactor",
+    "formatter",
+    "debugger",
+    "profiler",
+    "scriptanalyzer"
+  ],
+  "main": "./out/extension.js",
+  "l10n": "./l10n",
+  "activationEvents": [
+    "onLanguage:powershell",
+    "workspaceContains:**/*.ps1",
+    "workspaceContains:**/*.psm1",
+    "workspaceContains:**/*.psd1",
+    "onDebugResolve:openps"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Language analysis, navigation, formatting, and Module Explorer work in an untrusted workspace. Running scripts, consoles, debugging, profiling, Pester tests, and PSScriptAnalyzer are disabled there.",
+      "restrictedConfigurations": [
+        "openps.powershell.executable",
+        "openps.pester.command",
+        "openps.scriptAnalyzer.command"
+      ]
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "openps",
+          "title": "%viewsContainers.activitybar.openps.title%",
+          "icon": "assets/openps-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "openps": [
+        {
+          "id": "openps.modules",
+          "name": "%views.openps.modules.name%",
+          "icon": "assets/openps-activity.svg"
+        },
+        {
+          "id": "openps.launchpad",
+          "name": "%views.openps.launchpad.name%",
+          "icon": "assets/openps-activity.svg"
+        },
+        {
+          "id": "openps.profile",
+          "name": "%views.openps.profile.name%",
+          "icon": "assets/openps-activity.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "openps.modules",
+        "contents": "%viewsWelcome.modules.contents%"
+      },
+      {
+        "view": "openps.profile",
+        "contents": "%viewsWelcome.profile.contents%"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "powershell",
+        "path": "./snippets/powershell.json"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "openps.start",
+        "title": "%walkthroughs.start.title%",
+        "description": "%walkthroughs.start.description%",
+        "steps": [
+          {
+            "id": "runtime",
+            "title": "%walkthroughs.start.steps.runtime.title%",
+            "description": "%walkthroughs.start.steps.runtime.description%",
+            "media": {
+              "markdown": "assets/walkthrough/runtime.md"
+            },
+            "completionEvents": [
+              "onContext:openps.pwshFound",
+              "onCommand:openps.selectRuntime"
+            ]
+          },
+          {
+            "id": "debug",
+            "title": "%walkthroughs.start.steps.debug.title%",
+            "description": "%walkthroughs.start.steps.debug.description%",
+            "media": {
+              "markdown": "assets/walkthrough/debug.md"
+            },
+            "completionEvents": [
+              "onCommand:openps.debugFile",
+              "onDebugResolve:openps"
+            ]
+          },
+          {
+            "id": "test",
+            "title": "%walkthroughs.start.steps.test.title%",
+            "description": "%walkthroughs.start.steps.test.description%",
+            "media": {
+              "markdown": "assets/walkthrough/test.md"
+            },
+            "completionEvents": [
+              "onView:workbench.view.testing"
+            ]
+          }
+        ]
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "openps",
+        "required": [
+          "task"
+        ],
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "%taskDefinitions.openps.task.description%"
+          }
+        }
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "powershell"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "openps",
+        "label": "%debuggers.openps.label%",
+        "languages": [
+          "powershell"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "script"
+            ],
+            "properties": {
+              "script": {
+                "type": "string",
+                "description": "%debuggers.openps.script.description%",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "%debuggers.openps.args.description%",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "%debuggers.openps.cwd.description%",
+                "default": "${workspaceFolder}"
+              },
+              "executable": {
+                "type": "string",
+                "description": "%debuggers.openps.executable.description%"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "%debuggers.openps.stopOnEntry.description%",
+                "default": false
+              },
+              "env": {
+                "type": "object",
+                "description": "%debuggers.openps.env.description%"
+              },
+              "pathMappings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "localRoot": { "type": "string" },
+                    "remoteRoot": { "type": "string" }
+                  }
+                },
+                "description": "%debuggers.openps.pathMappings.description%"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "openps",
+            "request": "launch",
+            "name": "PowerShell: Launch Current File",
+            "script": "${file}",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "OpenPS: Launch Current PowerShell Script",
+            "description": "Debug the active PowerShell script.",
+            "body": {
+              "type": "openps",
+              "request": "launch",
+              "name": "PowerShell: Launch Current File",
+              "script": "^\"\\${file}\"",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          },
+          {
+            "label": "OpenPS: Launch Script with Arguments",
+            "description": "Debug a PowerShell script with arguments and stop on entry.",
+            "body": {
+              "type": "openps",
+              "request": "launch",
+              "name": "PowerShell: Launch Script",
+              "script": "^\"\\${workspaceFolder}/${1:script.ps1}\"",
+              "args": [],
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "stopOnEntry": true
+            }
+          }
+        ]
+      }
+    ],
+    "colors": [
+      {
+        "id": "openps.todoForeground",
+        "description": "%colors.todoForeground.description%",
+        "defaults": {
+          "dark": "#FFB86C",
+          "light": "#B35900",
+          "highContrast": "#FFD700",
+          "highContrastLight": "#7A3D00"
+        }
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "openps.runFile",
+        "key": "ctrl+f5",
+        "when": "editorTextFocus && editorLangId == powershell && isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runSelection",
+        "key": "f8",
+        "when": "editorTextFocus && editorLangId == powershell && isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runFileWithArgs",
+        "key": "shift+f8",
+        "when": "editorTextFocus && editorLangId == powershell && isWorkspaceTrusted"
+      }
+    ],
+    "commands": [
+      {
+        "command": "openps.runFile",
+        "title": "%commands.runFile.title%",
+        "category": "%category%",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runFileWithArgs",
+        "title": "%commands.runFileWithArgs.title%",
+        "category": "%category%",
+        "icon": "$(debug-start)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runFileWithRuntime",
+        "title": "%commands.runFileWithRuntime.title%",
+        "category": "%category%",
+        "icon": "$(versions)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runFunctionAtCursor",
+        "title": "%commands.runFunctionAtCursor.title%",
+        "category": "%category%",
+        "icon": "$(symbol-method)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.runSelection",
+        "title": "%commands.runSelection.title%",
+        "category": "%category%",
+        "icon": "$(run-below)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.dotSourceFile",
+        "title": "%commands.dotSourceFile.title%",
+        "category": "%category%",
+        "icon": "$(debug-step-into)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.importModule",
+        "title": "%commands.importModule.title%",
+        "category": "%category%",
+        "icon": "$(package)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.startConsole",
+        "title": "%commands.startConsole.title%",
+        "category": "%category%",
+        "icon": "$(terminal)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.restartConsole",
+        "title": "%commands.restartConsole.title%",
+        "category": "%category%",
+        "icon": "$(debug-restart)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.debugFile",
+        "title": "%commands.debugFile.title%",
+        "category": "%category%",
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.selectRuntime",
+        "title": "%commands.selectRuntime.title%",
+        "category": "%category%",
+        "icon": "$(versions)"
+      },
+      {
+        "command": "openps.selectTargetVersion",
+        "title": "%commands.selectTargetVersion.title%",
+        "category": "%category%",
+        "icon": "$(layers)"
+      },
+      {
+        "command": "openps.profileFile",
+        "title": "%commands.profileFile.title%",
+        "category": "%category%",
+        "icon": "$(dashboard)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.openProfile",
+        "title": "%commands.openProfile.title%",
+        "category": "%category%",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "openps.profile.sortBySelf",
+        "title": "%commands.profile.sortBySelf.title%",
+        "category": "%category%",
+        "icon": "$(sort-precedence)"
+      },
+      {
+        "command": "openps.profile.sortByInclusive",
+        "title": "%commands.profile.sortByInclusive.title%",
+        "category": "%category%",
+        "icon": "$(list-ordered)"
+      },
+      {
+        "command": "openps.profile.close",
+        "title": "%commands.profile.close.title%",
+        "category": "%category%",
+        "icon": "$(close)"
+      },
+      {
+        "command": "openps.newScriptOrModule",
+        "title": "%commands.newScriptOrModule.title%",
+        "category": "%category%",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "openps.openManifest",
+        "title": "%commands.openManifest.title%",
+        "category": "%category%",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "openps.generateManifest",
+        "title": "%commands.generateManifest.title%",
+        "category": "%category%",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "openps.expandAliases",
+        "title": "%commands.expandAliases.title%",
+        "category": "%category%",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "openps.organizeUsings",
+        "title": "%commands.organizeUsings.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "openps.analyseWorkspace",
+        "title": "%commands.analyseWorkspace.title%",
+        "category": "%category%",
+        "icon": "$(checklist)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "openps.formatFiles",
+        "title": "%commands.formatFiles.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "openps.goToTest",
+        "title": "%commands.goToTest.title%",
+        "category": "%category%",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "openps.copyQualifiedName",
+        "title": "%commands.copyQualifiedName.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "openps.showDependencies",
+        "title": "%commands.showDependencies.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "openps.showDependants",
+        "title": "%commands.showDependants.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "openps.reindex",
+        "title": "%commands.reindex.title%",
+        "category": "%category%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "openps.openSettings",
+        "title": "%commands.openSettings.title%",
+        "category": "%category%",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "openps.showLog",
+        "title": "%commands.showLog.title%",
+        "category": "%category%",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "openps.runFile",
+          "when": "editorLangId == powershell",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openps.runFileWithArgs",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openps.runFileWithRuntime",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "navigation@3"
+        },
+        {
+          "command": "openps.runSelection",
+          "when": "editorLangId == powershell",
+          "group": "navigation@4"
+        },
+        {
+          "command": "openps.dotSourceFile",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "navigation@5"
+        },
+        {
+          "command": "openps.debugFile",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "navigation@6"
+        },
+        {
+          "command": "openps.profileFile",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "navigation@7"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "openps.runSelection",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@1"
+        },
+        {
+          "command": "openps.runFunctionAtCursor",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@2"
+        },
+        {
+          "command": "openps.runFileWithArgs",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@3"
+        },
+        {
+          "command": "openps.dotSourceFile",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@4"
+        },
+        {
+          "command": "openps.importModule",
+          "when": "editorLangId == powershell && resourceExtname =~ /^\\.ps[dm]1$/i",
+          "group": "1_openps@4"
+        },
+        {
+          "command": "openps.expandAliases",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@5"
+        },
+        {
+          "command": "openps.organizeUsings",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@6"
+        },
+        {
+          "command": "openps.goToTest",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@7"
+        },
+        {
+          "command": "openps.copyQualifiedName",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@8"
+        },
+        {
+          "command": "openps.showDependencies",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@9"
+        },
+        {
+          "command": "openps.showDependants",
+          "when": "editorLangId == powershell",
+          "group": "1_openps@10"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "openps.newScriptOrModule",
+          "when": "explorerResourceIsFolder",
+          "group": "1_openps@1"
+        },
+        {
+          "command": "openps.runFile",
+          "when": "resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@2"
+        },
+        {
+          "command": "openps.debugFile",
+          "when": "resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@3"
+        },
+        {
+          "command": "openps.profileFile",
+          "when": "resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@4"
+        },
+        {
+          "command": "openps.dotSourceFile",
+          "when": "resourceExtname =~ /^\\.ps1$/i",
+          "group": "1_openps@5"
+        },
+        {
+          "command": "openps.importModule",
+          "when": "resourceExtname =~ /^\\.ps[dm]1$/i",
+          "group": "1_openps@3"
+        },
+        {
+          "command": "openps.generateManifest",
+          "when": "resourceExtname =~ /^\\.ps[dm]1$/i",
+          "group": "1_openps@4"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "openps.newScriptOrModule",
+          "when": "view == openps.modules",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openps.reindex",
+          "when": "view == openps.modules || view == openps.launchpad",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openps.openSettings",
+          "when": "view == openps.launchpad",
+          "group": "navigation@3"
+        },
+        {
+          "command": "openps.openProfile",
+          "when": "view == openps.profile",
+          "group": "navigation@1"
+        },
+        {
+          "command": "openps.profile.sortBySelf",
+          "when": "view == openps.profile && openps.profileOpen && openps.profileOrder == inclusive",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openps.profile.sortByInclusive",
+          "when": "view == openps.profile && openps.profileOpen && openps.profileOrder == self",
+          "group": "navigation@2"
+        },
+        {
+          "command": "openps.profile.close",
+          "when": "view == openps.profile && openps.profileOpen",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "openps.openManifest",
+          "when": "view == openps.modules && viewItem == openps.module",
+          "group": "inline@1"
+        },
+        {
+          "command": "openps.importModule",
+          "when": "view == openps.modules && viewItem == openps.module",
+          "group": "inline@2"
+        },
+        {
+          "command": "openps.newScriptOrModule",
+          "when": "view == openps.modules && (viewItem == openps.module || viewItem == openps.folder)",
+          "group": "1_openps@1"
+        },
+        {
+          "command": "openps.generateManifest",
+          "when": "view == openps.modules && viewItem == openps.module",
+          "group": "1_openps@2"
+        },
+        {
+          "command": "openps.runFile",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@1"
+        },
+        {
+          "command": "openps.runFileWithArgs",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@2"
+        },
+        {
+          "command": "openps.runFileWithRuntime",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@3"
+        },
+        {
+          "command": "openps.debugFile",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@4"
+        },
+        {
+          "command": "openps.profileFile",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@5"
+        },
+        {
+          "command": "openps.dotSourceFile",
+          "when": "view == openps.modules && (viewItem == openps.psFile || viewItem == openps.testFile)",
+          "group": "1_openps@6"
+        }
+      ]
+    },
+    "configuration": [
+      {
+        "title": "%configuration.Runtime.title%",
+        "properties": {
+          "openps.powershell.executable": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Runtime.powershell.executable.description%"
+          },
+          "openps.powershell.targetVersion": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "pattern": "^(\\d+\\.\\d+)?$",
+            "default": "",
+            "description": "%configuration.Runtime.powershell.targetVersion.description%"
+          },
+          "openps.powershell.edition": {
+            "type": "string",
+            "order": 2,
+            "scope": "resource",
+            "enum": [
+              "auto",
+              "Core",
+              "Desktop"
+            ],
+            "default": "auto",
+            "description": "%configuration.Runtime.powershell.edition.description%"
+          },
+          "openps.run.mode": {
+            "type": "string",
+            "order": 3,
+            "scope": "resource",
+            "enum": [
+              "console",
+              "task"
+            ],
+            "default": "console",
+            "description": "%configuration.Runtime.run.mode.description%"
+          },
+          "openps.run.workingDirectory": {
+            "type": "string",
+            "order": 4,
+            "scope": "resource",
+            "enum": [
+              "workspace",
+              "file"
+            ],
+            "default": "workspace",
+            "description": "%configuration.Runtime.run.workingDirectory.description%"
+          },
+          "openps.run.clearBeforeRun": {
+            "type": "boolean",
+            "order": 5,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.Runtime.run.clearBeforeRun.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Indexing.title%",
+        "properties": {
+          "openps.index.maxFileSize": {
+            "type": "number",
+            "order": 0,
+            "scope": "resource",
+            "minimum": 1000,
+            "default": 1000000,
+            "description": "%configuration.Indexing.index.maxFileSize.description%"
+          },
+          "openps.index.exclude": {
+            "type": "array",
+            "order": 1,
+            "scope": "resource",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "**/.git/**",
+              "**/node_modules/**",
+              "**/out/**",
+              "**/output/**",
+              "**/dist/**",
+              "**/TestResults/**"
+            ],
+            "description": "%configuration.Indexing.index.exclude.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Problems.title%",
+        "properties": {
+          "openps.diagnostics.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Problems.diagnostics.enable.description%"
+          },
+          "openps.diagnostics.scope": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "enum": [
+              "open",
+              "workspace"
+            ],
+            "default": "open",
+            "description": "%configuration.Problems.diagnostics.scope.description%"
+          },
+          "openps.diagnostics.problems": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Problems.diagnostics.problems.description%"
+          },
+          "openps.diagnostics.exclude": {
+            "type": "array",
+            "order": 3,
+            "scope": "resource",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "**/.git/**",
+              "**/node_modules/**",
+              "**/out/**",
+              "**/output/**"
+            ],
+            "description": "%configuration.Problems.diagnostics.exclude.description%"
+          },
+          "openps.diagnostics.severity": {
+            "type": "object",
+            "order": 4,
+            "scope": "resource",
+            "default": {},
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "error",
+                "warning",
+                "information",
+                "hint",
+                "off"
+              ]
+            },
+            "description": "%configuration.Problems.diagnostics.severity.description%"
+          },
+          "openps.scriptAnalyzer.run": {
+            "type": "string",
+            "order": 5,
+            "scope": "resource",
+            "enum": [
+              "never",
+              "onSave"
+            ],
+            "default": "never",
+            "description": "%configuration.Problems.scriptAnalyzer.run.description%"
+          },
+          "openps.scriptAnalyzer.command": {
+            "type": "string",
+            "order": 6,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Problems.scriptAnalyzer.command.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Formatting.title%",
+        "properties": {
+          "openps.format.engine": {
+            "type": "string",
+            "order": 0,
+            "scope": "resource",
+            "enum": [
+              "openps",
+              "scriptAnalyzer"
+            ],
+            "default": "openps",
+            "description": "%configuration.Formatting.format.engine.description%"
+          },
+          "openps.format.braces": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "enum": [
+              "otbs",
+              "allman",
+              "stroustrup",
+              "keep"
+            ],
+            "default": "otbs",
+            "description": "%configuration.Formatting.format.braces.description%"
+          },
+          "openps.format.alignProperties": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.Formatting.format.alignProperties.description%"
+          },
+          "openps.paste.addUsings": {
+            "type": "boolean",
+            "order": 3,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Formatting.paste.addUsings.description%"
+          },
+          "openps.files.updateReferences": {
+            "type": "string",
+            "order": 4,
+            "scope": "resource",
+            "enum": [
+              "prompt",
+              "always",
+              "never"
+            ],
+            "default": "prompt",
+            "description": "%configuration.Formatting.files.updateReferences.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.CodeLensandInlayHints.title%",
+        "properties": {
+          "openps.codeLens.references": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.references.description%"
+          },
+          "openps.codeLens.implementations": {
+            "type": "boolean",
+            "order": 1,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.implementations.description%"
+          },
+          "openps.codeLens.overrides": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.overrides.description%"
+          },
+          "openps.inlayHints.parameterNames": {
+            "type": "string",
+            "order": 3,
+            "scope": "resource",
+            "enum": [
+              "none",
+              "literals",
+              "all"
+            ],
+            "default": "literals",
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.parameterNames.description%"
+          },
+          "openps.inlayHints.variableTypes": {
+            "type": "boolean",
+            "order": 4,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.variableTypes.description%"
+          },
+          "openps.inlayHints.pipelineTypes": {
+            "type": "boolean",
+            "order": 5,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.pipelineTypes.description%"
+          },
+          "openps.todo.keywords": {
+            "type": "array",
+            "order": 6,
+            "scope": "resource",
+            "items": {
+              "type": "string",
+              "pattern": "^\\w+$"
+            },
+            "uniqueItems": true,
+            "default": [
+              "TODO",
+              "FIXME",
+              "HACK",
+              "XXX",
+              "BUG"
+            ],
+            "description": "%configuration.CodeLensandInlayHints.todo.keywords.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Testing.title%",
+        "properties": {
+          "openps.pester.command": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Testing.pester.command.description%"
+          },
+          "openps.pester.verbosity": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "enum": [
+              "None",
+              "Normal",
+              "Detailed",
+              "Diagnostic"
+            ],
+            "default": "Detailed",
+            "description": "%configuration.Testing.pester.verbosity.description%"
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check-types && node esbuild.js --production",
+    "vsix": "vsce package",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "npm run compile && vscode-test",
+    "check": "npm run compile && node scripts/l10n.js --check && npm test",
+    "l10n": "node scripts/l10n.js"
+  },
+  "overrides": {
+    "@vscode/test-cli": {
+      "mocha": "12.0.3"
+    },
+    "@azure/identity": {
+      "@azure/msal-node": "7.1.1"
+    },
+    "glob": "14.0.6",
+    "minimatch": "11.0.10"
+  },
+  "devDependencies": {
+    "@types/mocha": "10.0.10",
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.95.0",
+    "@vscode/test-cli": "0.0.15",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "fast-check": "4.11.0",
+    "mocha": "12.0.3",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

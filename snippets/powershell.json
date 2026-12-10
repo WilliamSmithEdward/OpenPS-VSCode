@@ -1,0 +1,437 @@
+{
+  "Simple Function": {
+    "prefix": "fn",
+    "body": [
+      "function ${1:Get-ItemName} {",
+      "\tparam(",
+      "\t\t[${2:string}]\\$${3:Name}",
+      "\t)",
+      "\t$0",
+      "}"
+    ],
+    "description": "PowerShell function with param block"
+  },
+  "Advanced Cmdlet Function": {
+    "prefix": "fnadv",
+    "body": [
+      "<#",
+      ".SYNOPSIS",
+      "\t${1:Short description of the function.}",
+      ".PARAMETER ${3:InputObject}",
+      "\t${4:Parameter description.}",
+      ".EXAMPLE",
+      "\t${2:Get-Resource} -${3:InputObject} 'example'",
+      "#>",
+      "function ${2:Get-Resource} {",
+      "\t[CmdletBinding()]",
+      "\t[OutputType([${5:PSCustomObject}])]",
+      "\tparam(",
+      "\t\t[Parameter(Mandatory, ValueFromPipeline)]",
+      "\t\t[${6:string}]",
+      "\t\t\\$${3:InputObject}",
+      "\t)",
+      "",
+      "\tbegin {",
+      "\t}",
+      "",
+      "\tprocess {",
+      "\t\t$0",
+      "\t}",
+      "",
+      "\tend {",
+      "\t}",
+      "}"
+    ],
+    "description": "Advanced PowerShell function with CmdletBinding, comment-based help, and begin/process/end"
+  },
+  "CmdletBinding with SupportsShouldProcess": {
+    "prefix": "cmdlet",
+    "body": [
+      "[CmdletBinding(SupportsShouldProcess, ConfirmImpact = '${1|Medium,High,Low|}')]",
+      "param(",
+      "\t[Parameter(Mandatory)]",
+      "\t[${2:string}]\\$${3:Path}",
+      ")",
+      "",
+      "if (\\$PSCmdlet.ShouldProcess(\\$${3:Path}, '${4:Update}')) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "CmdletBinding with SupportsShouldProcess guard"
+  },
+  "Parameter Block": {
+    "prefix": "param",
+    "body": [
+      "param(",
+      "\t[Parameter(${1:Mandatory})]",
+      "\t[${2:string}]\\$${3:Name}",
+      ")"
+    ],
+    "description": "PowerShell param() block"
+  },
+  "Validated Parameter": {
+    "prefix": "paramval",
+    "body": [
+      "[Parameter(Mandatory)]",
+      "[ValidateSet('${1:Dev}', '${2:Staging}', '${3:Prod}')]",
+      "[string]\\$${4:Environment}$0"
+    ],
+    "description": "Mandatory parameter with ValidateSet attribute"
+  },
+  "Begin Process End": {
+    "prefix": "process",
+    "body": [
+      "begin {",
+      "\t$1",
+      "}",
+      "process {",
+      "\t$0",
+      "}",
+      "end {",
+      "\t$2",
+      "}"
+    ],
+    "description": "Pipeline begin/process/end blocks"
+  },
+  "PowerShell Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:MyService} {",
+      "\t[${2:string}]\\$${3:Name}",
+      "",
+      "\t${1:MyService}([${2:string}]\\$${3:Name}) {",
+      "\t\t\\$this.${3:Name} = \\$${3:Name}",
+      "\t}",
+      "",
+      "\t[${4:string}] ${5:Describe}() {",
+      "\t\treturn $0",
+      "\t}",
+      "}"
+    ],
+    "description": "PowerShell 5+ class with constructor and method"
+  },
+  "PowerShell Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:LogLevel} {",
+      "\t${2:Debug} = 0",
+      "\t${3:Info} = 1",
+      "\t${4:Warning} = 2",
+      "\t${5:Error} = 3",
+      "}"
+    ],
+    "description": "PowerShell 5+ enum declaration"
+  },
+  "Try Catch": {
+    "prefix": "try",
+    "body": [
+      "try {",
+      "\t$1",
+      "} catch [${2:System.Exception}] {",
+      "\tWrite-Error \\$PSItem.Exception.Message",
+      "\t$0",
+      "}"
+    ],
+    "description": "Try/Catch error handling block"
+  },
+  "Try Catch Finally": {
+    "prefix": "tryf",
+    "body": [
+      "try {",
+      "\t$1",
+      "} catch {",
+      "\t$2",
+      "} finally {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Try/Catch/Finally block"
+  },
+  "Foreach Loop": {
+    "prefix": "foreach",
+    "body": [
+      "foreach (\\$${1:item} in \\$${2:collection}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Foreach statement"
+  },
+  "For Loop": {
+    "prefix": "for",
+    "body": [
+      "for (\\$${1:i} = 0; \\$${1:i} -lt \\$${2:items}.Count; \\$${1:i}++) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Indexed for loop"
+  },
+  "Switch Statement": {
+    "prefix": "switch",
+    "body": [
+      "switch (\\$${1:value}) {",
+      "\t'${2:CaseA}' { $3 }",
+      "\tdefault { $0 }",
+      "}"
+    ],
+    "description": "Switch statement"
+  },
+  "If Statement": {
+    "prefix": "if",
+    "body": [
+      "if (\\$${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If statement"
+  },
+  "If Else Statement": {
+    "prefix": "ifelse",
+    "body": [
+      "if (\\$${1:condition}) {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If/Else statement"
+  },
+  "Hashtable Literal": {
+    "prefix": "hash",
+    "body": [
+      "@{",
+      "\t${1:Key} = ${2:'Value'}",
+      "\t$0",
+      "}"
+    ],
+    "description": "Hashtable literal"
+  },
+  "PSCustomObject": {
+    "prefix": "psobj",
+    "body": [
+      "[PSCustomObject]@{",
+      "\t${1:Name} = ${2:\\$Name}",
+      "\t$0",
+      "}"
+    ],
+    "description": "PSCustomObject literal"
+  },
+  "Splatting Hashtable": {
+    "prefix": "splat",
+    "body": [
+      "\\$${1:params} = @{",
+      "\t${2:Path} = ${3:'.'}",
+      "\t$4",
+      "}",
+      "${5:Get-ChildItem} @${1:params}$0"
+    ],
+    "description": "Parameter splatting pattern"
+  },
+  "Comment-Based Help": {
+    "prefix": "help",
+    "body": [
+      "<#",
+      ".SYNOPSIS",
+      "\t${1:Brief summary.}",
+      ".DESCRIPTION",
+      "\t${2:Detailed description.}",
+      ".PARAMETER ${3:Name}",
+      "\t${4:Parameter description.}",
+      ".EXAMPLE",
+      "\t${5:Example usage.}",
+      ".OUTPUTS",
+      "\t${6:System.Object}",
+      "#>$0"
+    ],
+    "description": "PowerShell comment-based help block"
+  },
+  "Requires Directive": {
+    "prefix": "requires",
+    "body": [
+      "#Requires -Version ${1:7.0}",
+      "$0"
+    ],
+    "description": "#Requires version directive"
+  },
+  "Using Module": {
+    "prefix": "usingmod",
+    "body": [
+      "using module ${1:./MyModule.psm1}",
+      "$0"
+    ],
+    "description": "PowerShell using module directive"
+  },
+  "Pester Describe": {
+    "prefix": "describe",
+    "body": [
+      "Describe '${1:Feature}' {",
+      "\tBeforeAll {",
+      "\t\t$2",
+      "\t}",
+      "",
+      "\tIt '${3:behaves as expected}' {",
+      "\t\t$0 | Should -Be \\$true",
+      "\t}",
+      "}"
+    ],
+    "description": "Pester v5 Describe block"
+  },
+  "Pester Context": {
+    "prefix": "context",
+    "body": [
+      "Context '${1:When condition holds}' {",
+      "\tIt '${2:returns expected result}' {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Pester v5 Context block"
+  },
+  "Pester It": {
+    "prefix": "it",
+    "body": [
+      "It '${1:does something}' {",
+      "\t$0 | Should -Be \\$true",
+      "}"
+    ],
+    "description": "Pester v5 It test case"
+  },
+  "Pester BeforeAll": {
+    "prefix": "beforeall",
+    "body": [
+      "BeforeAll {",
+      "\t. \"\\$PSScriptRoot/${1:Module}.ps1\"",
+      "\t$0",
+      "}"
+    ],
+    "description": "Pester v5 BeforeAll setup block"
+  },
+  "Region Block": {
+    "prefix": "region",
+    "body": [
+      "#region ${1:Section}",
+      "$0",
+      "#endregion"
+    ],
+    "description": "Foldable #region / #endregion block"
+  },
+  "Write-Verbose": {
+    "prefix": "writev",
+    "body": [
+      "Write-Verbose \"${1:Message}\"$0"
+    ],
+    "description": "Write-Verbose message"
+  },
+  "Throw Error": {
+    "prefix": "throw",
+    "body": [
+      "throw \"${1:Error message}\"$0"
+    ],
+    "description": "Throw terminating error"
+  },
+  "Clean Block (PS 7.3+)": {
+    "prefix": "clean",
+    "body": [
+      "clean {",
+      "\t$0",
+      "}"
+    ],
+    "description": "PowerShell 7.3+ clean block for guaranteed pipeline resource cleanup"
+  },
+  "ForEach-Object Parallel (PS 7.0+)": {
+    "prefix": "foreachp",
+    "body": [
+      "${1:\\$items} | ForEach-Object -Parallel {",
+      "\t$0",
+      "} -ThrottleLimit ${2:5}"
+    ],
+    "description": "PowerShell 7.0+ parallel pipeline ForEach-Object block"
+  },
+  "Ternary Expression (PS 7.0+)": {
+    "prefix": "ternary",
+    "body": [
+      "(${1:\\$condition}) ? ${2:'yes'} : ${3:'no'}$0"
+    ],
+    "description": "PowerShell 7.0+ ternary conditional operator"
+  },
+  "Module Manifest (.psd1)": {
+    "prefix": "psd1",
+    "body": [
+      "@{",
+      "\tRootModule        = '${1:MyModule}.psm1'",
+      "\tModuleVersion     = '${2:0.1.0}'",
+      "\tGUID              = '${3:$UUID}'",
+      "\tAuthor            = '${4:Author}'",
+      "\tDescription       = '${5:Module description}'",
+      "\tPowerShellVersion = '${6:7.0}'",
+      "\tFunctionsToExport = @('${7:Get-Resource}')",
+      "\tCmdletsToExport   = @()",
+      "\tVariablesToExport = @()",
+      "\tAliasesToExport   = @()",
+      "}$0"
+    ],
+    "description": "PowerShell module manifest hashtable (.psd1)"
+  },
+  "Pester Mock": {
+    "prefix": "mock",
+    "body": [
+      "Mock ${1:Get-Item} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Pester Mock declaration"
+  },
+  "Pester Parameterized It (-ForEach)": {
+    "prefix": "itfor",
+    "body": [
+      "It '${1:handles <Value>}' -ForEach @(",
+      "\t@{ Value = ${2:'a'}; Expected = ${3:'a'} }",
+      ") {",
+      "\t$0 | Should -Be \\$Expected",
+      "}"
+    ],
+    "description": "Pester v5 data-driven It -ForEach test case"
+  },
+  "Using Namespace": {
+    "prefix": "usingns",
+    "body": [
+      "using namespace ${1:System.Collections.Generic}",
+      "$0"
+    ],
+    "description": "PowerShell using namespace directive"
+  },
+  "Pester BeforeEach": {
+    "prefix": "beforeeach",
+    "body": [
+      "BeforeEach {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Pester v5 BeforeEach per-test setup block"
+  },
+  "Pester AfterAll": {
+    "prefix": "afterall",
+    "body": [
+      "AfterAll {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Pester v5 AfterAll teardown block"
+  },
+  "Here-String": {
+    "prefix": "herestr",
+    "body": [
+      "@'",
+      "$0",
+      "'@"
+    ],
+    "description": "Verbatim PowerShell here-string"
+  },
+  "SuppressMessage Attribute": {
+    "prefix": "suppress",
+    "body": [
+      "[Diagnostics.CodeAnalysis.SuppressMessageAttribute('${1:PSAvoidUsingWriteHost}', '${2:}', Justification = '${3:Intentional}')]",
+      "$0"
+    ],
+    "description": "PSScriptAnalyzer / OpenPS SuppressMessageAttribute"
+  }
+}
