@@ -2,7 +2,7 @@
  * O(N + M log L) folding ranges, Smart Select (selection ranges), Document Links
  * (dot-source, using module, .LINK URLs), and TODO comment extraction.
  */
-import type { ScriptDoc, Span } from './ast';
+import type { CommandExpr, Expr, ScriptDoc, Span } from './ast';
 import { pathAt, walk } from './ast';
 
 export interface FoldRange {
@@ -194,7 +194,7 @@ function normalizeScriptRootPath(raw: string): string {
   return raw.replace(/^\$(?:\{PSScriptRoot\}|PSScriptRoot)[\\/]/i, './');
 }
 
-function extractJoinPathScriptRoot(cmd: import('./ast').CommandExpr): { target: string; span: Span } | undefined {
+function extractJoinPathScriptRoot(cmd: CommandExpr): { target: string; span: Span } | undefined {
   if (cmd.name.toLowerCase() !== 'join-path') return undefined;
   let pathSeg: string | 'SCRIPTROOT' | undefined;
   let childSeg: string | undefined;
@@ -203,7 +203,7 @@ function extractJoinPathScriptRoot(cmd: import('./ast').CommandExpr): { target: 
   let spanStart = Infinity;
   let spanEnd = -1;
 
-  const extractLit = (v: import('./ast').Expr): string | undefined => {
+  const extractLit = (v: Expr): string | undefined => {
     if (v.kind === 'LiteralExpr' && v.litKind === 'string' && typeof v.value === 'string' && (!v.parts || v.parts.length === 0)) {
       return v.value.replace(/^[\\/]+/, '');
     }
@@ -257,7 +257,7 @@ function extractJoinPathScriptRoot(cmd: import('./ast').CommandExpr): { target: 
   return { target: './' + parts.join('/'), span: { start: spanStart, end: spanEnd } };
 }
 
-function isStaticLinkTarget(rawTarget: string, nameExpr?: import('./ast').Expr): boolean {
+function isStaticLinkTarget(rawTarget: string, nameExpr?: Expr): boolean {
   if (!rawTarget) return false;
   if (nameExpr) {
     if (nameExpr.kind === 'LiteralExpr' && nameExpr.parts && nameExpr.parts.length > 0) {

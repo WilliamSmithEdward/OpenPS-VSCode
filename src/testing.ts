@@ -8,7 +8,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -53,7 +53,7 @@ export function registerTesting(workspace: Workspace): TestingController {
   const nodeLines = new Map<string, { file: string; line: number }>();
   const detailedCoverage = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
   const activeProcs = new Set<ChildProcess>();
-  const debugTempFiles = new Set<string>();
+  const debugTempDirs = new Set<string>();
   const debugSubs = new Set<vscode.Disposable>();
   let totalTests = 0;
   let syncTimer: NodeJS.Timeout | undefined;
@@ -354,10 +354,10 @@ export function registerTesting(workspace: Workspace): TestingController {
       return;
     }
 
-    const runId = randomUUID();
-    const xmlOut = join(tmpdir(), `openps-pester-${runId}.xml`);
-    const covOut = withCoverage ? join(tmpdir(), `openps-cov-${runId}.xml`) : undefined;
-    const runnerScriptPath = join(tmpdir(), `openps-pester-run-${runId}.ps1`);
+    const runDir = await mkdtemp(join(tmpdir(), 'openps-pester-'));
+    const xmlOut = join(runDir, 'pester.xml');
+    const covOut = withCoverage ? join(runDir, 'coverage.xml') : undefined;
+    const runnerScriptPath = join(runDir, 'run.ps1');
 
     const cfg = vscode.workspace.getConfiguration('openps', firstTargetUri ?? targetFolder?.uri);
     const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
@@ -366,11 +366,11 @@ export function registerTesting(workspace: Workspace): TestingController {
     const customCmd = cfg.get<string>('pester.command', '').trim();
 
     const script = buildPesterScript([...targetFiles], filterLines, filterFullNames, xmlOut, covOut, verbosity, customCmd);
-    // Run via temporary -File script so large test suites never hit Windows's 32KB -EncodedCommand limit
-    await writeFile(runnerScriptPath, script, 'utf8');
-
-    let stderrSummary = '';
+    // Run via temporary -File script in a private temp dir so large test suites never hit Windows's 32KB -EncodedCommand limit
     try {
+      await writeFile(runnerScriptPath, script, { encoding: 'utf8', mode: 0o600 });
+
+      let stderrSummary = '';
       await new Promise<void>((resolveRun) => {
         const outDec = new StringDecoder('utf8');
         const errDec = new StringDecoder('utf8');
@@ -410,139 +410,135 @@ export function registerTesting(workspace: Workspace): TestingController {
           done();
         });
       });
-    } finally {
-      await unlink(runnerScriptPath).catch(() => undefined);
-    }
 
-    const pickByFile = (candidates: vscode.TestItem[], caseFile?: string): vscode.TestItem | undefined => {
-      if (candidates.length === 1) return candidates[0];
-      if (caseFile) {
-        const normCase = resolve(caseFile).toLowerCase();
-        const byFile = candidates.find((it) => it.uri && resolve(it.uri.fsPath).toLowerCase() === normCase);
-        if (byFile) return byFile;
-      }
-      return candidates[0];
-    };
+      const pickByFile = (candidates: vscode.TestItem[], caseFile?: string): vscode.TestItem | undefined => {
+        if (candidates.length === 1) return candidates[0];
+        if (caseFile) {
+          const normCase = resolve(caseFile).toLowerCase();
+          const byFile = candidates.find((it) => it.uri && resolve(it.uri.fsPath).toLowerCase() === normCase);
+          if (byFile) return byFile;
+        }
+        return candidates[0];
+      };
 
-    try {
-      const xml = await readFile(xmlOut, 'utf8');
-      const cases = parsePesterXml(xml);
-      // Aggregate multi-case (-ForEach / -TestCases) outcomes per TestItem so a passing iteration never overwrites a failure
-      const byItem = new Map<vscode.TestItem, {
-        durationMs: number;
-        failures: vscode.TestMessage[];
-        anyPassed: boolean;
-        anySkipped: boolean;
-      }>();
-
-      for (const c of cases) {
-        const fullName = c.fullName ?? c.name;
-        const fnKey = fullName.toLowerCase();
-        let matched: vscode.TestItem | undefined;
-        const exact = leafByFullName.get(fnKey);
-        if (exact) matched = pickByFile(exact, c.file);
-        if (!matched) {
-          for (const [k, items] of leafByFullName) {
-            if (fnKey.endsWith(`.${k}`) || k.endsWith(`.${fnKey}`)) {
-              matched = pickByFile(items, c.file);
-              break;
-            }
-          }
-        }
-        if (!matched && templateMatchers.length > 0) {
-          const hits = templateMatchers.filter((m) => m.re.test(fullName) || m.re.test(c.name)).map((m) => m.item);
-          if (hits.length > 0) matched = pickByFile(hits, c.file);
-        }
-        if (!matched) {
-          const candidates = leafByLabel.get(c.name.toLowerCase());
-          if (candidates && candidates.length > 0) {
-            matched = candidates.length === 1 ? candidates[0] : (c.file ? pickByFile(candidates, c.file) : undefined);
-          }
-        }
-        if (!matched) continue;
-
-        let agg = byItem.get(matched);
-        if (!agg) {
-          agg = { durationMs: 0, failures: [], anyPassed: false, anySkipped: false };
-          byItem.set(matched, agg);
-        }
-        agg.durationMs += c.durationMs;
-        if (c.skipped) {
-          agg.anySkipped = true;
-        } else if (c.passed) {
-          agg.anyPassed = true;
-        } else {
-          const text = c.message ?? 'Test failed';
-          const msg = c.expected !== undefined && c.actual !== undefined
-            ? vscode.TestMessage.diff(text, c.expected, c.actual)
-            : new vscode.TestMessage(text);
-          if (c.file && c.line) {
-            msg.location = new vscode.Location(vscode.Uri.file(c.file), new vscode.Position(Math.max(0, c.line - 1), 0));
-          } else if (matched.uri && matched.range) {
-            msg.location = new vscode.Location(matched.uri, matched.range);
-          }
-          agg.failures.push(msg);
-        }
-      }
-
-      for (const [item, agg] of byItem) {
-        if (agg.failures.length > 0) {
-          run.failed(item, agg.failures, agg.durationMs);
-        } else if (agg.anyPassed) {
-          run.passed(item, agg.durationMs);
-        } else if (agg.anySkipped) {
-          run.skipped(item);
-        }
-      }
-    } catch {
-      // No XML output emitted: surface error on started items when not cancelled so Test Explorer doesn't hang
-      if (!token.isCancellationRequested && !run.token.isCancellationRequested) {
-        const errMsg = new vscode.TestMessage(
-          stderrSummary.trim() || vscode.l10n.t('Pester did not produce test results. Ensure the Pester module is installed.'),
-        );
-        for (const leaf of includedLeaves) {
-          run.errored(leaf, errMsg);
-        }
-      }
-    } finally {
-      await unlink(xmlOut).catch(() => undefined);
-    }
-
-    if (withCoverage && covOut) {
       try {
-        const covXml = await readFile(covOut, 'utf8');
-        const byFile = parseJaCoCoXml(covXml);
-        for (const [fileName, lines] of byFile) {
-          let fileUri: vscode.Uri | undefined;
-          if (isAbsolute(fileName) && existsSync(fileName)) {
-            fileUri = vscode.Uri.file(fileName);
-          } else if (targetFolder) {
-            const relFull = resolve(targetFolder.uri.fsPath, fileName);
-            if (existsSync(relFull)) fileUri = vscode.Uri.file(relFull);
-          }
-          if (!fileUri) {
-            const normGlob = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
-            let found = await vscode.workspace.findFiles(`**/${normGlob}`, '**/node_modules/**', 1);
-            if (found.length === 0 && normGlob.includes('/')) {
-              found = await vscode.workspace.findFiles(`**/${basename(normGlob)}`, '**/node_modules/**', 1);
+        const xml = await readFile(xmlOut, 'utf8');
+        const cases = parsePesterXml(xml);
+        // Aggregate multi-case (-ForEach / -TestCases) outcomes per TestItem so a passing iteration never overwrites a failure
+        const byItem = new Map<vscode.TestItem, {
+          durationMs: number;
+          failures: vscode.TestMessage[];
+          anyPassed: boolean;
+          anySkipped: boolean;
+        }>();
+
+        for (const c of cases) {
+          const fullName = c.fullName ?? c.name;
+          const fnKey = fullName.toLowerCase();
+          let matched: vscode.TestItem | undefined;
+          const exact = leafByFullName.get(fnKey);
+          if (exact) matched = pickByFile(exact, c.file);
+          if (!matched) {
+            for (const [k, items] of leafByFullName) {
+              if (fnKey.endsWith(`.${k}`) || k.endsWith(`.${fnKey}`)) {
+                matched = pickByFile(items, c.file);
+                break;
+              }
             }
-            if (found.length > 0) fileUri = found[0];
           }
-          if (!fileUri) continue;
-          const covered = lines.filter((l: CoverageLine) => l.hits > 0).length;
-          const fc = new vscode.FileCoverage(fileUri, new vscode.TestCoverageCount(covered, lines.length));
-          // `parseJaCoCoXml` already emits 0-based `l.line`; do NOT subtract 1 again.
-          const details = lines.map((l: CoverageLine) =>
-            new vscode.StatementCoverage(l.hits, new vscode.Position(Math.max(0, l.line), 0)),
-          );
-          detailedCoverage.set(fc, details);
-          run.addCoverage(fc);
+          if (!matched && templateMatchers.length > 0) {
+            const hits = templateMatchers.filter((m) => m.re.test(fullName) || m.re.test(c.name)).map((m) => m.item);
+            if (hits.length > 0) matched = pickByFile(hits, c.file);
+          }
+          if (!matched) {
+            const candidates = leafByLabel.get(c.name.toLowerCase());
+            if (candidates && candidates.length > 0) {
+              matched = candidates.length === 1 ? candidates[0] : (c.file ? pickByFile(candidates, c.file) : undefined);
+            }
+          }
+          if (!matched) continue;
+
+          let agg = byItem.get(matched);
+          if (!agg) {
+            agg = { durationMs: 0, failures: [], anyPassed: false, anySkipped: false };
+            byItem.set(matched, agg);
+          }
+          agg.durationMs += c.durationMs;
+          if (c.skipped) {
+            agg.anySkipped = true;
+          } else if (c.passed) {
+            agg.anyPassed = true;
+          } else {
+            const text = c.message ?? 'Test failed';
+            const msg = c.expected !== undefined && c.actual !== undefined
+              ? vscode.TestMessage.diff(text, c.expected, c.actual)
+              : new vscode.TestMessage(text);
+            if (c.file && c.line) {
+              msg.location = new vscode.Location(vscode.Uri.file(c.file), new vscode.Position(Math.max(0, c.line - 1), 0));
+            } else if (matched.uri && matched.range) {
+              msg.location = new vscode.Location(matched.uri, matched.range);
+            }
+            agg.failures.push(msg);
+          }
+        }
+
+        for (const [item, agg] of byItem) {
+          if (agg.failures.length > 0) {
+            run.failed(item, agg.failures, agg.durationMs);
+          } else if (agg.anyPassed) {
+            run.passed(item, agg.durationMs);
+          } else if (agg.anySkipped) {
+            run.skipped(item);
+          }
         }
       } catch {
-        // Ignore missing coverage file
-      } finally {
-        await unlink(covOut).catch(() => undefined);
+        // No XML output emitted: surface error on started items when not cancelled so Test Explorer doesn't hang
+        if (!token.isCancellationRequested && !run.token.isCancellationRequested) {
+          const errMsg = new vscode.TestMessage(
+            stderrSummary.trim() || vscode.l10n.t('Pester did not produce test results. Ensure the Pester module is installed.'),
+          );
+          for (const leaf of includedLeaves) {
+            run.errored(leaf, errMsg);
+          }
+        }
       }
+
+      if (withCoverage && covOut) {
+        try {
+          const covXml = await readFile(covOut, 'utf8');
+          const byFile = parseJaCoCoXml(covXml);
+          for (const [fileName, lines] of byFile) {
+            let fileUri: vscode.Uri | undefined;
+            if (isAbsolute(fileName) && existsSync(fileName)) {
+              fileUri = vscode.Uri.file(fileName);
+            } else if (targetFolder) {
+              const relFull = resolve(targetFolder.uri.fsPath, fileName);
+              if (existsSync(relFull)) fileUri = vscode.Uri.file(relFull);
+            }
+            if (!fileUri) {
+              const normGlob = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
+              let found = await vscode.workspace.findFiles(`**/${normGlob}`, '**/node_modules/**', 1);
+              if (found.length === 0 && normGlob.includes('/')) {
+                found = await vscode.workspace.findFiles(`**/${basename(normGlob)}`, '**/node_modules/**', 1);
+              }
+              if (found.length > 0) fileUri = found[0];
+            }
+            if (!fileUri) continue;
+            const covered = lines.filter((l: CoverageLine) => l.hits > 0).length;
+            const fc = new vscode.FileCoverage(fileUri, new vscode.TestCoverageCount(covered, lines.length));
+            // `parseJaCoCoXml` already emits 0-based `l.line`; do NOT subtract 1 again.
+            const details = lines.map((l: CoverageLine) =>
+              new vscode.StatementCoverage(l.hits, new vscode.Position(Math.max(0, l.line), 0)),
+            );
+            detailedCoverage.set(fc, details);
+            run.addCoverage(fc);
+          }
+        } catch {
+          // Ignore missing coverage file
+        }
+      }
+    } finally {
+      await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
     }
 
     run.end();
@@ -604,7 +600,8 @@ export function registerTesting(workspace: Workspace): TestingController {
     const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
     const customCmd = cfg.get<string>('pester.command', '').trim();
 
-    const runnerPath = join(tmpdir(), `openps-debug-pester-${randomUUID()}.ps1`);
+    const debugDir = await mkdtemp(join(tmpdir(), 'openps-debug-pester-'));
+    const runnerPath = join(debugDir, 'run.ps1');
     const paths = [...targetFiles].map(psQuote).join(', ');
     const filterStmt = filterLines.length > 0
       ? `$cfg.Filter.Line = @(${filterLines.map(psQuote).join(', ')})`
@@ -625,13 +622,13 @@ export function registerTesting(workspace: Workspace): TestingController {
       `    ${invokeV4}`,
       `}`,
     ].join('\n');
-    await writeFile(runnerPath, runnerSrc, 'utf8');
-    debugTempFiles.add(runnerPath);
+    await writeFile(runnerPath, runnerSrc, { encoding: 'utf8', mode: 0o600 });
+    debugTempDirs.add(debugDir);
 
     const sessionName = `Debug Pester Tests (${randomUUID().slice(0, 6)})`;
     const cleanupRunner = () => {
-      debugTempFiles.delete(runnerPath);
-      void unlink(runnerPath).catch(() => undefined);
+      debugTempDirs.delete(debugDir);
+      void rm(debugDir, { recursive: true, force: true }).catch(() => undefined);
     };
     const sub = vscode.debug.onDidTerminateDebugSession((session) => {
       if (session.name !== sessionName) return;
@@ -730,10 +727,10 @@ export function registerTesting(workspace: Workspace): TestingController {
         activeProcs.clear();
         for (const sub of debugSubs) sub.dispose();
         debugSubs.clear();
-        for (const tmp of debugTempFiles) {
-          void unlink(tmp).catch(() => undefined);
+        for (const tmp of debugTempDirs) {
+          void rm(tmp, { recursive: true, force: true }).catch(() => undefined);
         }
-        debugTempFiles.clear();
+        debugTempDirs.clear();
       }),
     ],
   };

@@ -4,8 +4,7 @@
  * Supports OpenPS JSON and Speedscope JSON (`sampled` and `evented`) profiles.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { readFile, unlink } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
@@ -246,7 +245,8 @@ export function registerProfiler(): ProfilerController {
     // Collect real AST executable statement lines (skips comments, here-strings, param headers, and declarations)
     const execLines = collectExecutableLines(doc.getText(), uri.toString(), 400);
 
-    const outPath = join(tmpdir(), `openps-profile-${randomUUID()}.json`);
+    const runDir = await mkdtemp(join(tmpdir(), 'openps-profile-'));
+    const outPath = join(runDir, 'profile.json');
     const psSrc = buildProfileBootstrap(uri.fsPath, outPath, execLines);
     const encoded = Buffer.from(psSrc, 'utf16le').toString('base64');
 
@@ -305,7 +305,7 @@ export function registerProfiler(): ProfilerController {
         );
       }
     } finally {
-      await unlink(outPath).catch(() => undefined);
+      await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 

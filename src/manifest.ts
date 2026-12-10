@@ -5,7 +5,6 @@
  * and `openps.generateManifest` (.psd1 generator & exporter sync).
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as vscode from 'vscode';
@@ -372,38 +371,6 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
         ? `@(\n${sortedAliases.map((a) => `        '${escapePsSingle(a)}'`).join('\n')}\n    )`
         : '@()';
 
-      if (existsSync(psd1Path)) {
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psd1Path));
-        const open = workspace.doc(doc);
-        const ht = findRootHashtable(open.doc);
-        if (!ht) {
-          void vscode.window.showWarningMessage(
-            vscode.l10n.t('Could not locate a root hashtable in {0}. Existing manifest was not modified.', basename(psd1Path)),
-          );
-          return;
-        }
-        const entry = ht.entries.find((e) => e.key.toLowerCase() === 'functionstoexport');
-        const aliasEntry = ht.entries.find((e) => e.key.toLowerCase() === 'aliasestoexport');
-        const we = new vscode.WorkspaceEdit();
-        if (entry) {
-          we.replace(doc.uri, workspace.rangeOf(open, entry.value), exportList);
-        } else {
-          const insertOffset = Math.max(ht.start + 1, ht.end - 1);
-          const pos = doc.positionAt(insertOffset);
-          const needsNewline = insertOffset > 0 && doc.getText().charCodeAt(insertOffset - 1) !== 10;
-          we.insert(doc.uri, pos, `${needsNewline ? '\n' : ''}    FunctionsToExport = ${exportList}\n`);
-        }
-        if (aliasEntry && sortedAliases.length > 0) {
-          we.replace(doc.uri, workspace.rangeOf(open, aliasEntry.value), aliasList);
-        }
-        await vscode.workspace.applyEdit(we);
-        await vscode.window.showTextDocument(doc);
-        void vscode.window.showInformationMessage(
-          vscode.l10n.t('Updated FunctionsToExport with {0} function(s).', sortedFns.length),
-        );
-        return;
-      }
-
       const detectedVer = workspace.getDetectedRuntimeVersion();
       const psVer = detectedVer && /^5\./.test(detectedVer) ? '5.1' : '7.0';
       const content = [
@@ -421,9 +388,49 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
         '}',
         '',
       ].join('\n');
-      await writeFile(psd1Path, content, 'utf8');
+
+      // Atomically create a new manifest if it does not yet exist; avoid TOCTOU existsSync + writeFile
+      let created = false;
+      try {
+        await writeFile(psd1Path, content, { encoding: 'utf8', flag: 'wx' });
+        created = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      }
+      if (created) {
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psd1Path));
+        await vscode.window.showTextDocument(doc);
+        return;
+      }
+
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psd1Path));
+      const open = workspace.doc(doc);
+      const ht = findRootHashtable(open.doc);
+      if (!ht) {
+        void vscode.window.showWarningMessage(
+          vscode.l10n.t('Could not locate a root hashtable in {0}. Existing manifest was not modified.', basename(psd1Path)),
+        );
+        return;
+      }
+      const entry = ht.entries.find((e) => e.key.toLowerCase() === 'functionstoexport');
+      const aliasEntry = ht.entries.find((e) => e.key.toLowerCase() === 'aliasestoexport');
+      const we = new vscode.WorkspaceEdit();
+      if (entry) {
+        we.replace(doc.uri, workspace.rangeOf(open, entry.value), exportList);
+      } else {
+        const insertOffset = Math.max(ht.start + 1, ht.end - 1);
+        const pos = doc.positionAt(insertOffset);
+        const needsNewline = insertOffset > 0 && doc.getText().charCodeAt(insertOffset - 1) !== 10;
+        we.insert(doc.uri, pos, `${needsNewline ? '\n' : ''}    FunctionsToExport = ${exportList}\n`);
+      }
+      if (aliasEntry && sortedAliases.length > 0) {
+        we.replace(doc.uri, workspace.rangeOf(open, aliasEntry.value), aliasList);
+      }
+      await vscode.workspace.applyEdit(we);
       await vscode.window.showTextDocument(doc);
+      void vscode.window.showInformationMessage(
+        vscode.l10n.t('Updated FunctionsToExport with {0} function(s).', sortedFns.length),
+      );
     },
   );
 

@@ -71,7 +71,7 @@ export function parseProfileJson(text: string): ProfileData | undefined {
           calls: Number(c.calls ?? 1) || 1,
         }));
       functions.push({
-        name: String(f.name ?? '<script>'),
+        name: String(f.name ?? '(script)'),
         file: String(f.file ?? ''),
         line: Number(f.line ?? 0) || 0,
         calls: Number(f.calls ?? 1) || 1,
@@ -255,7 +255,7 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `        for ($i = 2; $i -lt $raw.Count; $i++) {`,
     `            $fr = $raw[$i]`,
     `            if (-not $fr.ScriptName) { continue }`,
-    `            $cname = if ($fr.FunctionName) { [string]$fr.FunctionName } else { '<script>' }`,
+    `            $cname = if ($fr.FunctionName) { [string]$fr.FunctionName } else { '(script)' }`,
     `            $stackKeys.Add((__OpenPsEnsure ([string]$fr.ScriptName) ([int]$fr.ScriptLineNumber) $cname))`,
     `            if ($stackKeys.Count -eq 2) { $parentFrame = $fr }`,
     `        }`,
@@ -263,7 +263,7 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `        $topKey = $stackKeys[0]`,
     `        $__openps_stats[$topKey].calls++`,
     `        if ($null -ne $parentFrame) {`,
-    `            $pName = if ($parentFrame.FunctionName) { [string]$parentFrame.FunctionName } else { '<script>' }`,
+    `            $pName = if ($parentFrame.FunctionName) { [string]$parentFrame.FunctionName } else { '(script)' }`,
     `            $pKey = "$($parentFrame.ScriptName):$($parentFrame.ScriptLineNumber):$pName"`,
     `            $cm = $__openps_callers[$topKey]`,
     `            if (-not $cm.ContainsKey($pKey)) {`,

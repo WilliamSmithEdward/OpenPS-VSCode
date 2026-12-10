@@ -2,7 +2,7 @@
  * Conservative, high-confidence PowerShell static diagnostics aligned with
  * PSScriptAnalyzer best practices and OpenPS's zero-false-positive philosophy.
  */
-import type { AstNode, Comment, Expr, ParameterNode, ScriptBlockNode, ScriptDoc, Span } from './ast';
+import type { AstNode, AttributeNode, Comment, Expr, ParamBlockNode, ParameterNode, ScriptBlockNode, ScriptDoc, Span, VarExpr } from './ast';
 import { eachChild, walk } from './ast';
 import type { Index } from './index';
 import { APPROVED_VERBS, AUTOMATIC_VAR_MAP, normalizeAttributeName, normalizeTypeName, VERB_SYNONYMS } from './symbols';
@@ -219,7 +219,7 @@ function isTerminatingStmt(stmt: AstNode): boolean {
   return stmt.kind === 'ReturnStmt' || stmt.kind === 'ThrowStmt' || stmt.kind === 'FlowStmt';
 }
 
-function unwrapAssignTarget(expr: Expr): { varExpr: import('./ast').VarExpr; isArrayTyped: boolean } | undefined {
+function unwrapAssignTarget(expr: Expr): { varExpr: VarExpr; isArrayTyped: boolean } | undefined {
   let cur: Expr = expr;
   let isArrayTyped = false;
   while (cur.kind === 'CastExpr' || cur.kind === 'AttributedExpr') {
@@ -481,8 +481,8 @@ export function checkDoc(
 
   // Check script-level param block + top-level array-addition-in-loop
   const checkParamBlockDiagnostics = (
-    pb: import('./ast').ParamBlockNode,
-    leadingAttrs: readonly import('./ast').AttributeNode[],
+    pb: ParamBlockNode,
+    leadingAttrs: readonly AttributeNode[],
     ownerSpan: Span,
     ownerLabel: string,
     usesPsCmdlet: boolean,

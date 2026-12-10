@@ -201,7 +201,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       case 'stackTrace': {
         const frames = this.lastStack.map((f, idx) => ({
           id: idx + 1,
-          name: f.name || '<script>',
+          name: f.name || '(script)',
           source: f.file ? { path: toLocalPath(f.file, this.pathMappings) } : undefined,
           line: Math.max(1, Number(f.line) || 1),
           column: 1,

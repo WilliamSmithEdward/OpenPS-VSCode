@@ -276,7 +276,7 @@ export function buildDebugBootstrap(
     `        $script:__nextRef = 100`,
     `        $stackList = [System.Collections.Generic.List[object]]::new()`,
     `        foreach ($fr in $sender.GetCallStack()) {`,
-    `            $fnName = if ($fr.FunctionName) { [string]$fr.FunctionName } else { '<script>' }`,
+    `            $fnName = if ($fr.FunctionName) { [string]$fr.FunctionName } else { '(script)' }`,
     `            $stackList.Add(@{ name = $fnName; file = [string]$fr.ScriptName; line = [int]$fr.ScriptLineNumber })`,
     `        }`,
     `        $locals = Get-OpenPsScopeVars $sender 'Local'`,
