@@ -3,7 +3,7 @@
  * workspace `.ps1`/`.psm1`/`.psd1` files, file watchers, and open editors.
  * Uses coalesced index events, mtime+size skip checks, and a 96-entry LRU disk doc cache.
  */
-import { readFile, stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
@@ -603,22 +603,32 @@ export class Workspace implements vscode.Disposable {
     const ticket = (this.reads.get(key) ?? 0) + 1;
     this.reads.set(key, ticket);
     try {
-      const st = await stat(uri.fsPath);
-      if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return false;
-      if (st.size > this.maxFileSize(uri)) {
-        if (this.index.files.has(key)) {
-          this.removeUri(key, notify);
-          return true;
+      const fh = await open(uri.fsPath, 'r');
+      let st;
+      let buf: Buffer;
+      try {
+        st = await fh.stat();
+        if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return false;
+        const maxSize = this.maxFileSize(uri);
+        if (st.size > maxSize) {
+          if (this.index.files.has(key)) {
+            this.removeUri(key, notify);
+            return true;
+          }
+          return false;
         }
-        return false;
-      }
 
-      const prevStat = this.diskStats.get(key);
-      if (prevStat && prevStat.mtimeMs === st.mtimeMs && prevStat.size === st.size && this.index.files.has(key)) {
-        return false;
-      }
+        const prevStat = this.diskStats.get(key);
+        if (prevStat && prevStat.mtimeMs === st.mtimeMs && prevStat.size === st.size && this.index.files.has(key)) {
+          return false;
+        }
 
-      const text = decodeTextBuffer(await readFile(uri.fsPath));
+        buf = await fh.readFile();
+        if (buf.byteLength > maxSize) return false;
+      } finally {
+        await fh.close();
+      }
+      const text = decodeTextBuffer(buf);
       if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return false;
 
       const wasIndexed = this.index.files.has(key);

@@ -149,6 +149,23 @@ export function decodeTextBuffer(buf: Uint8Array): string {
   return Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).toString('utf8');
 }
 
+/** Linear single-pass XML tag stripper that never emits residual `<` or `>` characters. */
+function stripXmlTags(s: string): string {
+  let out = '';
+  let inTag = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 60) {
+      inTag = true;
+    } else if (ch === 62) {
+      inTag = false;
+    } else if (!inTag) {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
 /** Converts Windows PowerShell 5.1 `#< CLIXML` serialized stderr payloads into readable plain text. */
 export function stripClixml(text: string): string {
   if (!text || !text.includes('#< CLIXML')) return text;
@@ -169,7 +186,7 @@ export function stripClixml(text: string): string {
       .replace(/&amp;/g, '&');
     if (decoded) parts.push(decoded);
   }
-  return parts.length > 0 ? parts.join('').trim() : cleaned.replace(/<[^>]+>/g, '').trim();
+  return parts.length > 0 ? parts.join('').trim() : stripXmlTags(cleaned).trim();
 }
 
 /** Parses output from `pwsh --version` (e.g. `PowerShell 7.4.6` or `PowerShell 7.5.0-preview.3`). */
