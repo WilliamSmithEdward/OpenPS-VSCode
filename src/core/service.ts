@@ -8,6 +8,7 @@
  * call/type hierarchies, and CodeLens.
  */
 import type {
+  AssignStmt,
   AstNode,
   ClassDecl,
   CommandExpr,
@@ -716,7 +717,7 @@ export class Service {
     path: readonly AstNode[],
     preferUri?: string,
   ): { cmdSym: Sym; cmdExpr: CommandExpr } | undefined {
-    let assignNode: import('./ast').AssignStmt | undefined;
+    let assignNode: AssignStmt | undefined;
     let varName: string | undefined;
     for (let i = path.length - 1; i >= 0; i--) {
       const n = path[i];

@@ -22,6 +22,7 @@ import type {
   ScriptBlockNode,
   ScriptDoc,
   Span,
+  Stmt,
   TernaryExpr,
   VarExpr,
 } from './ast';
@@ -187,7 +188,7 @@ export function organizeUsings(doc: ScriptDoc): TextEdit[] {
   return [{ start, end, newText: sorted }];
 }
 
-function hasStmtByBinarySearch(stmts: readonly import('./ast').Stmt[], target: AstNode): boolean {
+function hasStmtByBinarySearch(stmts: readonly Stmt[], target: AstNode): boolean {
   let lo = 0;
   let hi = stmts.length - 1;
   while (lo <= hi) {
