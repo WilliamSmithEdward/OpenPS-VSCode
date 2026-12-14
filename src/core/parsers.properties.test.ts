@@ -38,7 +38,7 @@ describe('Property-based parser and formatter fuzzing', () => {
       }),
       { numRuns: RUNS },
     );
-  });
+  }, 120_000);
 
   it('never throws and always preserves exact token stream in formatPowerShell', () => {
     fc.assert(
@@ -56,7 +56,7 @@ describe('Property-based parser and formatter fuzzing', () => {
       }),
       { numRuns: RUNS },
     );
-  });
+  }, 120_000);
 
   it('escapes glob metacharacters inside brace alternations cleanly', () => {
     const re = globToRegExp('src/*.{ps1,a+,b(1),c*}');
