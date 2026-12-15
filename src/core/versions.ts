@@ -198,16 +198,23 @@ export function versionErrors(doc: ScriptDoc, target: PsVersion | undefined): Ve
           });
           i++;
         } else if (next === 117 && raw.charCodeAt(i + 2) === 123) {
-          const close = raw.indexOf('}', i + 3);
-          if (close > i + 3 && /^[0-9a-fA-F]{1,6}$/.test(raw.slice(i + 3, close))) {
+          // Bounded 1..6 hex-digit scan before `}` so malformed `` `u{ `` repeats stay strictly O(N)
+          let p = i + 3;
+          const maxEnd = Math.min(raw.length, i + 9);
+          while (p < maxEnd) {
+            const c = raw.charCodeAt(p);
+            if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) p++;
+            else break;
+          }
+          if (p > i + 3 && p < raw.length && raw.charCodeAt(p) === 125) {
             out.push({
               start: node.start + i,
-              end: node.start + close + 1,
+              end: node.start + p + 1,
               code: 'ps-version',
               requiredVersion: '6.0',
-              message: `Unicode escape sequence '${raw.slice(i, close + 1)}' requires PowerShell 6.0 or later (target is ${targetStr}).`,
+              message: `Unicode escape sequence '${raw.slice(i, p + 1)}' requires PowerShell 6.0 or later (target is ${targetStr}).`,
             });
-            i = close;
+            i = p;
           }
         } else {
           i++; // skip escaped char (including `` `` ``)

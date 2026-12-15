@@ -14,7 +14,7 @@ import type {
   Stmt,
   UsingStmt,
 } from './ast';
-import { walk } from './ast';
+import { detachOpt, detachString, walk } from './ast';
 import { parseHelpComment, type HelpDoc } from './helpdoc';
 import { parseRequires, type RequiresInfo } from './manifest';
 
@@ -696,28 +696,44 @@ function normalizeSimpleType(t: string): string {
   }
 }
 
+const MAX_TYPE_NORM_DEPTH = 16;
+
+/** Linearly peels trailing array rank brackets (`[]`, `[,]`, `[][]`) from the end of `t` without backtracking regexes. */
+export function splitTrailingArrayRanks(t: string): { base: string; ranks: string } {
+  let end = t.length;
+  while (end >= 2 && t.charCodeAt(end - 1) === 93) { // ']'
+    let p = end - 2;
+    while (p >= 0 && t.charCodeAt(p) === 44) p--; // ','
+    if (p >= 0 && t.charCodeAt(p) === 91) { // '['
+      end = p;
+    } else {
+      break;
+    }
+  }
+  if (end === t.length) return { base: t, ranks: '' };
+  return { base: t.slice(0, end), ranks: t.slice(end) };
+}
+
 /**
  * Normalizes a PowerShell / .NET type name while preserving array ranks (`string[]`,
  * `fileinfo[]`) and generic type arguments (`List[string]`, `Dictionary[string, int]`).
  */
-export function normalizeTypeName(raw: string): string {
+export function normalizeTypeName(raw: string, depth = 0): string {
+  if (depth > MAX_TYPE_NORM_DEPTH) return raw.trim();
   let t = stripOuterMatchingBrackets(raw.trim());
   if (!t) return '';
 
-  // Peel trailing array rank brackets `[]`, `[,]`
-  let arraySuffix = '';
-  const arrMatch = /((?:\[,*\])+)$/.exec(t);
-  if (arrMatch) {
-    arraySuffix = arrMatch[1];
-    t = t.slice(0, -arraySuffix.length).trim();
-  }
+  // Peel trailing array rank brackets `[]`, `[,]` linearly
+  const split = splitTrailingArrayRanks(t);
+  const arraySuffix = split.ranks;
+  t = split.base.trim();
 
   // Handle generic arguments `Base[Arg1, Arg2]`
   const openBracket = t.indexOf('[');
   if (openBracket > 0 && t.endsWith(']')) {
     const base = normalizeSimpleType(t.slice(0, openBracket).trim());
     const inner = t.slice(openBracket + 1, -1);
-    const args = splitTopLevelCommas(inner).map((a) => normalizeTypeName(a));
+    const args = splitTopLevelCommas(inner).map((a) => normalizeTypeName(a, depth + 1));
     return `${base}[${args.join(', ')}]${arraySuffix}`;
   }
 
@@ -928,16 +944,50 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
   const byStart = new Map<number, Sym>();
   const varsByKey = new Map<string, Sym>();
   const membersByContainer = new Map<string, Sym[]>();
-  const moduleName = inferModuleNameFromUri(doc.uri, isStub);
+  const moduleName = detachOpt(inferModuleNameFromUri(doc.uri, isStub));
   const requires = parseRequires(doc.comments);
   const lineStarts = buildLineStarts(doc.text);
   let hasTypes = false;
+
+  const detachParam = (p: ParamInfo): ParamInfo => ({
+    ...p,
+    name: detachString(p.name),
+    type: detachOpt(p.type),
+    defaultValue: detachOpt(p.defaultValue),
+    aliases: p.aliases?.map(detachString),
+    validateSet: p.validateSet?.map(detachString),
+  });
+
+  const detachObjectProps = (props?: Map<string, ObjectPropInfo>): Map<string, ObjectPropInfo> | undefined => {
+    if (!props) return undefined;
+    const out = new Map<string, ObjectPropInfo>();
+    for (const [k, op] of props) {
+      out.set(detachString(k), {
+        ...op,
+        name: detachString(op.name),
+        type: detachString(op.type),
+      });
+    }
+    return out;
+  };
 
   const addSym = (raw: Omit<Sym, 'nameLine' | 'nameCol' | 'nameEndLine' | 'nameEndCol'>) => {
     const sPos = posOfOffset(lineStarts, raw.nameStart);
     const ePos = posOfOffset(lineStarts, raw.nameEnd);
     const sym: Sym = {
       ...raw,
+      name: detachString(raw.name),
+      key: detachString(raw.key),
+      fqn: detachString(raw.fqn),
+      container: detachOpt(raw.container),
+      scope: detachOpt(raw.scope),
+      type: detachOpt(raw.type),
+      returnType: detachOpt(raw.returnType),
+      literalPreview: detachOpt(raw.literalPreview),
+      bases: raw.bases?.map(detachString),
+      aliases: raw.aliases?.map(detachString),
+      params: raw.params?.map(detachParam),
+      objectProps: detachObjectProps(raw.objectProps),
       nameLine: sPos.line,
       nameCol: sPos.col,
       nameEndLine: ePos.line,
@@ -1080,8 +1130,8 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
 
       for (const al of meta.aliases) {
         aliases.push({
-          alias: al,
-          target: node.name,
+          alias: detachString(al),
+          target: detachString(node.name),
           uri: doc.uri,
           start: node.nameSpan.start,
           end: node.nameSpan.end,
@@ -1197,13 +1247,22 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
     }
   });
 
+  const detachedUsings: UsingStmt[] = doc.root.usings.map((u) => ({
+    kind: 'UsingStmt',
+    start: u.start,
+    end: u.end,
+    usingKind: u.usingKind,
+    target: detachString(u.target),
+    targetSpan: { start: u.targetSpan.start, end: u.targetSpan.end },
+  }));
+
   return {
     uri: doc.uri,
     isStub,
     moduleName,
     symbols,
     aliases,
-    usings: doc.root.usings,
+    usings: detachedUsings,
     requires,
     dotSources,
     exports,
@@ -1225,9 +1284,9 @@ function extractCommandMeta(
   // Dot-sourcing: `. ./Helpers.ps1` or `. "$PSScriptRoot/Helpers.ps1"` or `. ${PSScriptRoot}\Helpers.ps1`
   if (cmd.invocationOp === '.' && cmd.name) {
     dotSources.push({
-      target: cmd.name.replace(/^\$(?:\{PSScriptRoot\}|PSScriptRoot)[\\/]/i, './'),
-      raw: cmd.name,
-      span: cmd.nameSpan,
+      target: detachString(cmd.name.replace(/^\$(?:\{PSScriptRoot\}|PSScriptRoot)[\\/]/i, './')),
+      raw: detachString(cmd.name),
+      span: { start: cmd.nameSpan.start, end: cmd.nameSpan.end },
     });
     return;
   }
@@ -1253,8 +1312,8 @@ function extractCommandMeta(
     if (!targetName && posIdx < positionals.length) targetName = positionals[posIdx++];
     if (aliasName && targetName) {
       aliases.push({
-        alias: aliasName,
-        target: targetName,
+        alias: detachString(aliasName),
+        target: detachString(targetName),
         uri,
         start: cmd.start,
         end: cmd.end,
@@ -1273,11 +1332,11 @@ function extractCommandMeta(
         if (arg.value.kind === 'ArrayExpr') {
           for (const el of arg.value.elements) {
             const sv = stringLiteral(el);
-            if (sv) exports.push(sv);
+            if (sv) exports.push(detachString(sv));
           }
         } else {
           const sv = stringLiteral(arg.value);
-          if (sv) exports.push(sv);
+          if (sv) exports.push(detachString(sv));
         }
       }
     }

@@ -430,4 +430,25 @@ describe('PowerShell lexer and parser', () => {
     expect(doc.comments[0].text).toContain('% windir %');
     expect(doc.comments[1].text).toContain('06.05.2020');
   });
+
+  it('survives deeply nested and adversarial inputs without stack overflow or quadratic hang', () => {
+    const t0 = performance.now();
+    const cases = [
+      '-'.repeat(5000) + '1',
+      '[int]'.repeat(5000) + '$x',
+      '[A'.repeat(5000),
+      '$a='.repeat(5000) + '1',
+      'for(' + '$a='.repeat(5000) + '1;1;1){}',
+      'echo ' + ','.repeat(5000) + '1',
+      '@{a=echo '.repeat(2000) + '1' + '}'.repeat(2000),
+      '$a' + ' ?? $a'.repeat(5000),
+      '[A('.repeat(4000),
+      '@(' + '1,'.repeat(40_000) + '1)',
+    ];
+    for (const src of cases) {
+      const doc = parse(src);
+      expect(doc.root.kind).toBe('ScriptBlock');
+    }
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
 });

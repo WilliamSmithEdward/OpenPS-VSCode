@@ -5,11 +5,13 @@
  * and cycle-safe BFS lineage.
  */
 import type { ManifestInfo } from './manifest';
-import { normalizeTypeName, type AliasDecl, type FileInfo, type Sym } from './symbols';
+import { normalizeTypeName, splitTrailingArrayRanks, type AliasDecl, type FileInfo, type Sym } from './symbols';
+
+const MAX_MEMBER_CACHE = 512;
 
 /** Strips trailing array ranks (`[]`, `[,]`) and generic type arguments (`[T]`) to get the base type key. */
 function stripTypeDecorators(name: string): string {
-  let norm = normalizeTypeName(name).replace(/(?:\[,*\])+$/, '');
+  let norm = splitTrailingArrayRanks(normalizeTypeName(name)).base;
   const open = norm.indexOf('[');
   if (open > 0) norm = norm.slice(0, open);
   return norm.replace(/`\d+$/, '');
@@ -132,11 +134,14 @@ export class Index {
   private removeFileEntries(uri: string, prev: FileInfo): void {
     this.files.delete(uri);
 
+    const touchedNames = new Set<string>();
+    const touchedFqns = new Set<string>();
+
     for (const sym of prev.symbols) {
       this._symbolCount = Math.max(0, this._symbolCount - 1);
       if (this.isGloballyIndexed(sym)) {
-        this.removeFromMap(this.byName, sym.key, sym);
-        this.removeFromMap(this.byFqn, sym.fqn.toLowerCase(), sym);
+        touchedNames.add(sym.key);
+        touchedFqns.add(sym.fqn.toLowerCase());
       }
 
       if (sym.isDeprecated) {
@@ -160,6 +165,22 @@ export class Index {
           if (bucket.size === 0) bucketMap.delete(ch);
         }
       }
+    }
+
+    // Filter each touched bucket once in O(N) instead of O(N^2) indexOf + splice per symbol
+    for (const key of touchedNames) {
+      const list = this.byName.get(key);
+      if (!list) continue;
+      const filtered = list.filter((s) => s.uri !== uri);
+      if (filtered.length === 0) this.byName.delete(key);
+      else this.byName.set(key, filtered);
+    }
+    for (const key of touchedFqns) {
+      const list = this.byFqn.get(key);
+      if (!list) continue;
+      const filtered = list.filter((s) => s.uri !== uri);
+      if (filtered.length === 0) this.byFqn.delete(key);
+      else this.byFqn.set(key, filtered);
     }
 
     for (const al of prev.aliases) {
@@ -197,12 +218,24 @@ export class Index {
     if (this.manifests.delete(uri)) this._version++;
   }
 
-  private removeFromMap<T>(map: Map<string, T[]>, key: string, item: T): void {
-    const list = map.get(key);
-    if (!list) return;
-    const idx = list.indexOf(item);
-    if (idx >= 0) list.splice(idx, 1);
-    if (list.length === 0) map.delete(key);
+  /** Releases all indexed entries and derived caches (called on workspace disposal). */
+  clear(): void {
+    this.files.clear();
+    this.manifests.clear();
+    this.byName.clear();
+    this.byFqn.clear();
+    this.aliases.clear();
+    this.globalsByChar.clear();
+    this.workspaceByChar.clear();
+    this.aliasesByChar.clear();
+    this.aliasesByTarget.clear();
+    this.types.clear();
+    this.globalVars.clear();
+    this.deprecatedCounts.clear();
+    this.memberCache = undefined;
+    this.subtypeMap = undefined;
+    this._symbolCount = 0;
+    this._version++;
   }
 
   private invalidateDerived(): void {
@@ -320,12 +353,11 @@ export class Index {
   /** All instance and static members of `typeName` (including inherited members, array members, & overloads). */
   membersOf(typeName: string): Sym[] {
     const normFull = normalizeTypeName(typeName).toLowerCase();
-    const isArrayType = /(?:\[,*\])+$/.test(normFull);
+    const isArrayType = splitTrailingArrayRanks(normFull).ranks.length > 0;
     const norm = stripTypeDecorators(typeName).toLowerCase();
     if (!norm) return [];
     const cacheKey = isArrayType ? `${norm}[]` : norm;
-    if (!this.memberCache) this.memberCache = new Map();
-    const cached = this.memberCache.get(cacheKey);
+    const cached = this.memberCache?.get(cacheKey);
     if (cached) return cached;
 
     const out: Sym[] = [];
@@ -362,7 +394,11 @@ export class Index {
       addFromChain(this.lineage(norm), false, false);
     }
 
-    this.memberCache.set(cacheKey, out);
+    if (out.length > 0) {
+      if (!this.memberCache) this.memberCache = new Map();
+      else if (this.memberCache.size >= MAX_MEMBER_CACHE) this.memberCache.clear();
+      this.memberCache.set(cacheKey, out);
+    }
     return out;
   }
 

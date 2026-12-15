@@ -85,9 +85,13 @@ export function parseProfileJson(text: string): ProfileData | undefined {
 
   // Format 2: Speedscope JSON (`shared.frames` + `profiles`, both `sampled` and `evented`)
   if (obj.shared && typeof obj.shared === 'object' && Array.isArray(obj.profiles)) {
-    const frames = (obj.shared as { frames?: Array<{ name?: string; file?: string; line?: number }> }).frames ?? [];
-    const first = obj.profiles[0] as Record<string, unknown> | undefined;
-    if (!first) return undefined;
+    const rawFrames = (obj.shared as { frames?: unknown }).frames;
+    const frames: Array<{ name?: string; file?: string; line?: number }> = Array.isArray(rawFrames)
+      ? rawFrames.map((f) => (f && typeof f === 'object' ? (f as { name?: string; file?: string; line?: number }) : {}))
+      : [];
+    const firstRaw = obj.profiles[0];
+    if (!firstRaw || typeof firstRaw !== 'object') return undefined;
+    const first = firstRaw as Record<string, unknown>;
     const unit = String(first.unit ?? 'microseconds');
     const factor = unit === 'nanoseconds' ? 0.001 : unit === 'milliseconds' ? 1000 : unit === 'seconds' ? 1_000_000 : 1;
 
@@ -142,15 +146,17 @@ export function parseProfileJson(text: string): ProfileData | undefined {
 
     let totalUs = 0;
     if (first.type === 'sampled' && Array.isArray(first.samples) && Array.isArray(first.weights)) {
-      const samples = first.samples as number[][];
-      const weights = first.weights as number[];
+      const samples = first.samples as unknown[];
+      const weights = first.weights as unknown[];
       for (let i = 0; i < samples.length; i++) {
         const stack = samples[i];
+        if (!Array.isArray(stack)) continue;
         const w = (Number(weights[i]) || 0) * factor;
         totalUs += w;
         const seen = new Set<string>();
         for (let d = 0; d < stack.length; d++) {
-          const idx = stack[d];
+          const idx = Number(stack[d]);
+          if (!Number.isFinite(idx)) continue;
           const fn = getFn(idx);
           const fk = frameKey(idx);
           if (!seen.has(fk)) {
@@ -160,32 +166,41 @@ export function parseProfileJson(text: string): ProfileData | undefined {
           if (d === stack.length - 1) {
             fn.selfUs += w;
             fn.calls++;
-            if (d > 0) recordCaller(idx, stack[d - 1]);
+            if (d > 0) {
+              const prevIdx = Number(stack[d - 1]);
+              if (Number.isFinite(prevIdx)) recordCaller(idx, prevIdx);
+            }
           }
         }
       }
     } else if (first.type === 'evented' && Array.isArray(first.events)) {
-      const events = first.events as Array<{ type?: string; at?: number; frame?: number }>;
-      const stack: Array<{ frame: number; openAt: number; childUs: number }> = [];
-      for (const ev of events) {
+      const events = first.events as unknown[];
+      const stack: Array<{ frame: number; key: string; openAt: number; childUs: number }> = [];
+      const activeKeyCount = new Map<string, number>();
+      for (const rawEv of events) {
+        if (!rawEv || typeof rawEv !== 'object') continue;
+        const ev = rawEv as { type?: unknown; at?: unknown; frame?: unknown };
         if (typeof ev.frame !== 'number' || typeof ev.at !== 'number') continue;
         const atUs = ev.at * factor;
         if (ev.type === 'O') {
           if (stack.length > 0) {
             recordCaller(ev.frame, stack[stack.length - 1].frame);
           }
-          stack.push({ frame: ev.frame, openAt: atUs, childUs: 0 });
+          const key = frameKey(ev.frame);
+          stack.push({ frame: ev.frame, key, openAt: atUs, childUs: 0 });
+          activeKeyCount.set(key, (activeKeyCount.get(key) ?? 0) + 1);
         } else if (ev.type === 'C' && stack.length > 0) {
           const top = stack.pop()!;
+          const remaining = (activeKeyCount.get(top.key) ?? 1) - 1;
+          if (remaining <= 0) activeKeyCount.delete(top.key);
+          else activeKeyCount.set(top.key, remaining);
           const dur = Math.max(0, atUs - top.openAt);
           const self = Math.max(0, dur - top.childUs);
           const fn = getFn(top.frame);
           fn.calls++;
           fn.selfUs += self;
-          // Avoid double-counting inclusive time on direct recursion (keyed by frame identity)
-          const topKey = frameKey(top.frame);
-          const alreadyOnStack = stack.some((s) => frameKey(s.frame) === topKey);
-          if (!alreadyOnStack) fn.inclusiveUs += dur;
+          // O(1) recursion guard: only add inclusive time on outermost frame closure
+          if (remaining <= 0) fn.inclusiveUs += dur;
           totalUs += self;
           if (stack.length > 0) {
             stack[stack.length - 1].childUs += dur;

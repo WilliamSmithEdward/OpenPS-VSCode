@@ -61,57 +61,81 @@ function hasParameterizedFlag(cmd: CommandExpr): boolean {
 }
 
 function scanNode(
-  node: AstNode,
+  root: AstNode,
   uri: string,
-  prefix: string,
-  fullPrefix: string,
-  out: PesterTestNode[],
-  seenIds: Set<string>,
+  initialPrefix: string,
+  initialFullPrefix: string,
+  initialOut: PesterTestNode[],
+  initialSeenIds: Set<string>,
 ): void {
-  if (node.kind === 'FunctionDecl' || node.kind === 'ClassDecl' || node.kind === 'EnumDecl') return;
-
-  if (node.kind === 'CommandExpr') {
-    const lower = node.name.toLowerCase();
-    if (lower === 'describe' || lower === 'context' || lower === 'it') {
-      const label = firstStringArg(node) ?? node.name;
-      const baseId = prefix ? `${prefix} :: ${label}` : label;
-      let id = baseId;
-      let suffix = 2;
-      while (seenIds.has(id)) {
-        id = `${baseId} #${suffix++}`;
-      }
-      seenIds.add(id);
-      const fullName = fullPrefix ? `${fullPrefix}.${label}` : label;
-      const body = scriptBlockArg(node);
-      const children: PesterTestNode[] = [];
-      if (body && lower !== 'it') {
-        scanNode(body, uri, id, fullName, children, new Set<string>());
-      }
-      out.push({
-        kind: lower,
-        name: label,
-        id,
-        fullName,
-        span: { start: node.start, end: node.end },
-        uri,
-        isParameterized: hasParameterizedFlag(node),
-        children,
-      });
-      return;
-    }
-    // Recurse into invoked scriptblocks (`& { Describe ... }`) and ScriptBlockExpr arguments (InModuleScope, ForEach-Object, etc.)
-    if (node.nameExpr?.kind === 'ScriptBlockExpr') {
-      scanNode(node.nameExpr.body, uri, prefix, fullPrefix, out, seenIds);
-    }
-    for (const arg of node.args) {
-      if (arg.value?.kind === 'ScriptBlockExpr') {
-        scanNode(arg.value.body, uri, prefix, fullPrefix, out, seenIds);
-      }
-    }
-    return;
+  interface Frame {
+    node: AstNode;
+    prefix: string;
+    fullPrefix: string;
+    out: PesterTestNode[];
+    seenIds: Set<string>;
   }
+  const stack: Frame[] = [{
+    node: root,
+    prefix: initialPrefix,
+    fullPrefix: initialFullPrefix,
+    out: initialOut,
+    seenIds: initialSeenIds,
+  }];
+  const kids: AstNode[] = [];
 
-  eachChild(node, (child) => scanNode(child, uri, prefix, fullPrefix, out, seenIds));
+  while (stack.length > 0) {
+    const { node, prefix, fullPrefix, out, seenIds } = stack.pop()!;
+    if (node.kind === 'FunctionDecl' || node.kind === 'ClassDecl' || node.kind === 'EnumDecl') continue;
+
+    if (node.kind === 'CommandExpr') {
+      const lower = node.name.toLowerCase();
+      if (lower === 'describe' || lower === 'context' || lower === 'it') {
+        const label = firstStringArg(node) ?? node.name;
+        const baseId = prefix ? `${prefix} :: ${label}` : label;
+        let id = baseId;
+        let suffix = 2;
+        while (seenIds.has(id)) {
+          id = `${baseId} #${suffix++}`;
+        }
+        seenIds.add(id);
+        const fullName = fullPrefix ? `${fullPrefix}.${label}` : label;
+        const body = scriptBlockArg(node);
+        const children: PesterTestNode[] = [];
+        out.push({
+          kind: lower,
+          name: label,
+          id,
+          fullName,
+          span: { start: node.start, end: node.end },
+          uri,
+          isParameterized: hasParameterizedFlag(node),
+          children,
+        });
+        if (body && lower !== 'it') {
+          stack.push({ node: body, prefix: id, fullPrefix: fullName, out: children, seenIds: new Set<string>() });
+        }
+        continue;
+      }
+      // Recurse into invoked scriptblocks (`& { Describe ... }`) and ScriptBlockExpr arguments (InModuleScope, ForEach-Object, etc.)
+      for (let i = node.args.length - 1; i >= 0; i--) {
+        const arg = node.args[i];
+        if (arg.value?.kind === 'ScriptBlockExpr') {
+          stack.push({ node: arg.value.body, prefix, fullPrefix, out, seenIds });
+        }
+      }
+      if (node.nameExpr?.kind === 'ScriptBlockExpr') {
+        stack.push({ node: node.nameExpr.body, prefix, fullPrefix, out, seenIds });
+      }
+      continue;
+    }
+
+    kids.length = 0;
+    eachChild(node, (child) => kids.push(child));
+    for (let i = kids.length - 1; i >= 0; i--) {
+      stack.push({ node: kids[i], prefix, fullPrefix, out, seenIds });
+    }
+  }
 }
 
 export function discoverPesterTests(doc: ScriptDoc): PesterTestNode[] {
@@ -180,12 +204,111 @@ function decodeXml(s: string): string {
     .replace(/&amp;/g, '&');
 }
 
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+/** Linearly scans balanced/self-closing XML elements matching `tagNames` (lowercase) without regex backtracking. */
+function scanXmlElements(xml: string, tagNames: readonly string[]): Array<{ attrs: string; body: string }> {
+  const out: Array<{ attrs: string; body: string }> = [];
+  const lower = xml.toLowerCase();
+  const len = xml.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = lower.indexOf('<', pos);
+    if (lt < 0) break;
+    let matchedTag = '';
+    for (const name of tagNames) {
+      if (lower.startsWith(name, lt + 1)) {
+        const after = lower.charCodeAt(lt + 1 + name.length);
+        if (after === 32 || after === 9 || after === 10 || after === 13 || after === 62 || after === 47) {
+          matchedTag = name;
+          break;
+        }
+      }
+    }
+    if (!matchedTag) {
+      pos = lt + 1;
+      continue;
+    }
+    // Find end of opening tag `>` or `/>` respecting quoted attribute values
+    let i = lt + 1 + matchedTag.length;
+    let quote = 0;
+    let openEnd = -1;
+    let selfClosing = false;
+    while (i < len) {
+      const c = xml.charCodeAt(i);
+      if (quote !== 0) {
+        if (c === quote) quote = 0;
+      } else if (c === 34 || c === 39) {
+        quote = c;
+      } else if (c === 62) { // '>'
+        openEnd = i;
+        selfClosing = i > lt + 1 && xml.charCodeAt(i - 1) === 47;
+        break;
+      }
+      i++;
+    }
+    if (openEnd < 0) break;
+    const attrsEnd = selfClosing ? openEnd - 1 : openEnd;
+    const attrs = xml.slice(lt + 1 + matchedTag.length, attrsEnd);
+    if (selfClosing) {
+      out.push({ attrs, body: '' });
+      pos = openEnd + 1;
+      continue;
+    }
+    const closeTag = `</${matchedTag}>`;
+    const closeIdx = lower.indexOf(closeTag, openEnd + 1);
+    if (closeIdx < 0) break; // No closing tag remains in the document; stop linearly
+    out.push({ attrs, body: xml.slice(openEnd + 1, closeIdx) });
+    pos = closeIdx + closeTag.length;
+  }
+  return out;
+}
+
+function extractXmlTagText(body: string, tagName: string): string | undefined {
+  const lower = body.toLowerCase();
+  const open = `<${tagName}>`;
+  const start = lower.indexOf(open);
+  if (start < 0) return undefined;
+  const contentStart = start + open.length;
+  const close = `</${tagName}>`;
+  const end = lower.indexOf(close, contentStart);
+  if (end < 0) return undefined;
+  const raw = body.slice(contentStart, end);
+  if (raw.startsWith('<![CDATA[') && raw.endsWith(']]>')) {
+    return raw.slice(9, -3);
+  }
+  return decodeXml(raw);
+}
+
 function extractExpectedActual(message: string | undefined): { expected?: string; actual?: string } {
   if (!message) return {};
-  // Matches Pester `Expected 'foo', but got 'bar'.` or `Expected strings to be the same, ... Expected: 'foo' Actual: 'bar'`
-  const m1 = /Expected\s+(['"]?)([\s\S]*?)\1,\s*but\s+got\s+(['"]?)([\s\S]*?)\3\.?(?:\r?\n|$)/i.exec(message);
-  if (m1) return { expected: m1[2], actual: m1[4] };
-  const m2 = /Expected:\s*([^\r\n]+)\r?\n\s*(?:Actual|But was):\s*([^\r\n]+)/i.exec(message);
+  // Linear string scan for Pester `Expected 'foo', but got 'bar'.`
+  const lower = message.toLowerCase();
+  const expIdx = lower.indexOf('expected');
+  if (expIdx >= 0) {
+    const gotIdx = lower.indexOf(', but got', expIdx + 8);
+    if (gotIdx > expIdx + 8) {
+      let exp = message.slice(expIdx + 8, gotIdx).trim();
+      let got = message.slice(gotIdx + 9);
+      const nl = got.search(/\r?\n/);
+      if (nl >= 0) got = got.slice(0, nl);
+      got = got.trim();
+      if (got.endsWith('.')) got = got.slice(0, -1);
+      const unquote = (v: string) =>
+        v.length >= 2 && ((v[0] === "'" && v[v.length - 1] === "'") || (v[0] === '"' && v[v.length - 1] === '"'))
+          ? v.slice(1, -1)
+          : v;
+      if (exp.length > 0 || got.length > 0) {
+        return { expected: unquote(exp), actual: unquote(got) };
+      }
+    }
+  }
+  const m2 = /Expected:[ \t]*([^\r\n]+)\r?\n[ \t]*(?:Actual|But was):[ \t]*([^\r\n]+)/i.exec(message);
   if (m2) return { expected: m2[1].trim(), actual: m2[2].trim() };
   return {};
 }
@@ -197,25 +320,29 @@ function xmlAttr(attrs: string, name: string): string | undefined {
 }
 
 function extractStackLocation(body: string): { file?: string; line?: number } {
-  const stMatch = /<stack-trace>(?:(<!\[CDATA\[)([\s\S]*?)\]\]>|([\s\S]*?))<\/stack-trace>/i.exec(body);
-  const trace = stMatch ? (stMatch[1] ? stMatch[2] : decodeXml(stMatch[3] ?? '')) : '';
+  const trace = extractXmlTagText(body, 'stack-trace') ?? '';
   if (!trace) return {};
-  // Pester v5: `at ..., C:\path\Foo.Tests.ps1: line 42`, `at ..., C:/path/Foo.Tests.ps1:42`, or `at line 42 in ...`
-  const m1 = /,\s*([^\r\n:]+(?::[\\/][^\r\n:]+)?):\s*(?:line\s+)?(\d+)/i.exec(trace);
-  if (m1) return { file: m1[1].trim(), line: Math.max(1, Number(m1[2])) };
-  const m2 = /\bat\s+line\s+(\d+)\s+in\s+([^\r\n]+)/i.exec(trace);
-  if (m2) return { file: m2[2].trim(), line: Math.max(1, Number(m2[1])) };
+  // Scan line-by-line without overlapping quantifiers
+  for (const rawLine of trace.split(/\r?\n/)) {
+    const comma = rawLine.indexOf(',');
+    if (comma >= 0) {
+      const rest = rawLine.slice(comma + 1).trim();
+      const lineMatch = /:\s*(?:line\s+)?(\d+)\s*$/i.exec(rest);
+      if (lineMatch && lineMatch.index > 0) {
+        const file = rest.slice(0, lineMatch.index).trim();
+        if (file) return { file, line: Math.max(1, Number(lineMatch[1])) };
+      }
+    }
+    const m2 = /\bat\s+line\s+(\d+)\s+in\s+([^\r\n]+)/i.exec(rawLine);
+    if (m2) return { file: m2[2].trim(), line: Math.max(1, Number(m2[1])) };
+  }
   return {};
 }
 
 /** Parses Pester NUnit XML or JUnit XML test results. */
 export function parsePesterXml(xml: string): PesterResultCase[] {
   const out: PesterResultCase[] = [];
-  const re = /<test-?case\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/test-?case>)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    const attrs = m[1];
-    const body = m[2] ?? '';
+  for (const { attrs, body } of scanXmlElements(xml, ['test-case', 'testcase'])) {
     const descAttr = xmlAttr(attrs, 'description');
     const nameAttr = xmlAttr(attrs, 'name');
     const name = decodeXml(descAttr ?? nameAttr ?? 'Unnamed test');
@@ -239,13 +366,12 @@ export function parsePesterXml(xml: string): PesterResultCase[] {
       || (!isSkipped && successVal === 'false');
 
     let message: string | undefined;
-    const msgEl = /<message>(?:(<!\[CDATA\[)([\s\S]*?)\]\]>|([\s\S]*?))<\/message>/i.exec(body);
-    if (msgEl) {
-      // Do NOT decode XML entities inside CDATA payloads
-      message = msgEl[1] ? msgEl[2].trim() : decodeXml((msgEl[3] ?? '').trim());
+    const msgText = extractXmlTagText(body, 'message');
+    if (msgText !== undefined) {
+      message = msgText.trim();
     } else {
-      const failAttrMatch = /<(?:failure|error)\b((?:[^>"']|"[^"]*"|'[^']*')*)/i.exec(body);
-      const failMsg = failAttrMatch ? xmlAttr(failAttrMatch[1], 'message') : undefined;
+      const failEls = scanXmlElements(body, ['failure', 'error']);
+      const failMsg = failEls[0] ? xmlAttr(failEls[0].attrs, 'message') : undefined;
       if (failMsg !== undefined) message = decodeXml(failMsg.trim());
     }
     const { expected, actual } = hasFailure ? extractExpectedActual(message) : {};
@@ -271,22 +397,17 @@ export function parsePesterXml(xml: string): PesterResultCase[] {
 export function parseJaCoCoXml(xml: string): Map<string, CoverageLine[]> {
   const map = new Map<string, CoverageLine[]>();
   const parseSourceFiles = (chunk: string, pkgPrefix: string) => {
-    const sfRe = /<sourcefile\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/sourcefile>)/gi;
-    let m: RegExpExecArray | null;
-    while ((m = sfRe.exec(chunk)) !== null) {
-      const rawName = xmlAttr(m[1], 'name');
-      const body = m[2];
+    for (const { attrs, body } of scanXmlElements(chunk, ['sourcefile'])) {
+      const rawName = xmlAttr(attrs, 'name');
       if (!rawName || !body) continue;
       const fileName = decodeXml(rawName).replace(/\\/g, '/');
       const fullKey = pkgPrefix && !fileName.includes('/') && !fileName.includes(':')
         ? `${pkgPrefix}/${fileName}`
         : fileName;
       const lines: CoverageLine[] = [];
-      const lineRe = /<line\b((?:[^>"']|"[^"]*"|'[^']*')*)\/?>/gi;
-      let lm: RegExpExecArray | null;
-      while ((lm = lineRe.exec(body)) !== null) {
-        const nr = xmlAttr(lm[1], 'nr');
-        const ci = xmlAttr(lm[1], 'ci');
+      for (const lineEl of scanXmlElements(body, ['line'])) {
+        const nr = xmlAttr(lineEl.attrs, 'nr');
+        const ci = xmlAttr(lineEl.attrs, 'ci');
         if (nr !== undefined && ci !== undefined) {
           lines.push({ line: Number(nr) - 1, hits: Number(ci) });
         }
@@ -295,16 +416,14 @@ export function parseJaCoCoXml(xml: string): Map<string, CoverageLine[]> {
     }
   };
 
-  const pkgRe = /<package\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/package>)/gi;
-  let matchedPkg = false;
-  let pm: RegExpExecArray | null;
-  while ((pm = pkgRe.exec(xml)) !== null) {
-    matchedPkg = true;
-    if (!pm[2]) continue;
-    const pkgName = decodeXml(xmlAttr(pm[1], 'name') ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-    parseSourceFiles(pm[2], pkgName);
-  }
-  if (!matchedPkg) {
+  const pkgs = scanXmlElements(xml, ['package']);
+  if (pkgs.length > 0) {
+    for (const { attrs, body } of pkgs) {
+      if (!body) continue;
+      const pkgName = stripTrailingSlashes(decodeXml(xmlAttr(attrs, 'name') ?? '').replace(/\\/g, '/'));
+      parseSourceFiles(body, pkgName);
+    }
+  } else {
     parseSourceFiles(xml, '');
   }
   return map;

@@ -626,39 +626,77 @@ export class Service {
     }
 
     if (body) {
-      const visitLocals = (n: AstNode, pipeTy: string | undefined) => {
-        if (n !== body && (n.kind === 'FunctionDecl' || n.kind === 'ClassDecl')) return;
-        if (n.kind === 'ScriptBlockExpr' && n.body !== body && n.body.paramBlock) return;
-        if (n.kind === 'PipelineStmt' || n.kind === 'PipelineExpr') {
-          let curPipe = pipeTy;
-          for (let k = 0; k < n.elements.length; k++) {
-            const el = n.elements[k];
-            visitLocals(el, k > 0 ? curPipe : pipeTy);
-            curPipe = this.inferSinglePipelineStage(open, el, curPipe, map, enclosingCls);
+      type LocalWork =
+        | { kind: 'node'; node: AstNode; pipeTy: string | undefined }
+        | { kind: 'pipeStep'; elements: readonly Expr[]; idx: number; curPipe: string | undefined; outerPipe: string | undefined }
+        | { kind: 'pipeAdvance'; elements: readonly Expr[]; idx: number; curPipe: string | undefined; outerPipe: string | undefined }
+        | { kind: 'afterObj'; obj: Expr; rest: readonly AstNode[]; pipeTy: string | undefined };
+
+      const stack: LocalWork[] = [{ kind: 'node', node: body, pipeTy: undefined }];
+      const scratch: AstNode[] = [];
+      const pushChildren = (node: AstNode, childPipe: string | undefined) => {
+        scratch.length = 0;
+        eachChild(node, (c) => scratch.push(c));
+        for (let i = scratch.length - 1; i >= 0; i--) {
+          stack.push({ kind: 'node', node: scratch[i], pipeTy: childPipe });
+        }
+      };
+
+      while (stack.length > 0) {
+        const frame = stack.pop()!;
+        if (frame.kind === 'pipeStep') {
+          const { elements, idx, curPipe, outerPipe } = frame;
+          if (idx >= elements.length) continue;
+          stack.push({ kind: 'pipeAdvance', elements, idx, curPipe, outerPipe });
+          stack.push({ kind: 'node', node: elements[idx], pipeTy: idx > 0 ? curPipe : outerPipe });
+          continue;
+        }
+        if (frame.kind === 'pipeAdvance') {
+          const { elements, idx, curPipe, outerPipe } = frame;
+          if (idx + 1 < elements.length) {
+            const nextPipe = this.inferSinglePipelineStage(open, elements[idx], curPipe, map, enclosingCls);
+            stack.push({ kind: 'pipeStep', elements, idx: idx + 1, curPipe: nextPipe, outerPipe });
           }
-          return;
+          continue;
+        }
+        if (frame.kind === 'afterObj') {
+          const elemTy = unwrapElementType(this.inferExprType(open, frame.obj, map, 0, enclosingCls, frame.pipeTy));
+          const nextPipe = elemTy ?? frame.pipeTy;
+          for (let i = frame.rest.length - 1; i >= 0; i--) {
+            stack.push({ kind: 'node', node: frame.rest[i], pipeTy: nextPipe });
+          }
+          continue;
+        }
+
+        const n = frame.node;
+        const pipeTy = frame.pipeTy;
+        if (n !== body && (n.kind === 'FunctionDecl' || n.kind === 'ClassDecl')) continue;
+        if (n.kind === 'ScriptBlockExpr' && n.body !== body && n.body.paramBlock) continue;
+        if (n.kind === 'PipelineStmt' || n.kind === 'PipelineExpr') {
+          if (n.elements.length > 0) {
+            stack.push({ kind: 'pipeStep', elements: n.elements, idx: 0, curPipe: pipeTy, outerPipe: pipeTy });
+          }
+          continue;
         }
         if (n.kind === 'MemberExpr' && n.isCall && !n.isStatic && (n.member.toLowerCase() === 'where' || n.member.toLowerCase() === 'foreach')) {
-          visitLocals(n.object, pipeTy);
-          const elemTy = unwrapElementType(this.inferExprType(open, n.object, map, 0, enclosingCls, pipeTy));
-          for (const arg of n.args) visitLocals(arg, elemTy ?? pipeTy);
-          return;
+          stack.push({ kind: 'afterObj', obj: n.object, rest: n.args, pipeTy });
+          stack.push({ kind: 'node', node: n.object, pipeTy });
+          continue;
         }
         if (n.kind === 'CatchClause') {
-          eachChild(n, (c) => visitLocals(c, 'errorrecord'));
-          return;
+          pushChildren(n, 'errorrecord');
+          continue;
         }
         if (n.kind === 'SwitchStmt') {
-          visitLocals(n.subject, pipeTy);
-          const subjTy = unwrapElementType(this.inferExprType(open, n.subject, map, 0, enclosingCls, pipeTy));
-          for (const cl of n.clauses) visitLocals(cl, subjTy ?? pipeTy);
-          return;
+          stack.push({ kind: 'afterObj', obj: n.subject, rest: n.clauses, pipeTy });
+          stack.push({ kind: 'node', node: n.subject, pipeTy });
+          continue;
         }
         if (n.kind === 'NamedBlock' && n.blockKind === 'process' && ownerFnSym) {
           const pipeParam = ownerFnSym.params?.find((p) => p.valueFromPipeline && p.type);
           const blockPipe = pipeParam?.type ? unwrapElementType(pipeParam.type) : pipeTy;
-          eachChild(n, (c) => visitLocals(c, blockPipe));
-          return;
+          pushChildren(n, blockPipe);
+          continue;
         }
         if (n.kind === 'AssignStmt') {
           let target: Expr = n.target;
@@ -670,8 +708,8 @@ export class Service {
           if (target.kind === 'VarExpr') {
             recordAssign(target, n.value, explicitType, pipeTy);
           }
-          eachChild(n, (c) => visitLocals(c, pipeTy));
-          return;
+          pushChildren(n, pipeTy);
+          continue;
         }
         if (n.kind === 'ForStmt' && n.init) {
           const inits = n.init.kind === 'ArrayExpr' ? n.init.elements : [n.init];
@@ -683,8 +721,8 @@ export class Service {
               if (tv) recordAssign(tv, item.stmt.value, undefined, pipeTy);
             }
           }
-          eachChild(n, (c) => visitLocals(c, pipeTy));
-          return;
+          pushChildren(n, pipeTy);
+          continue;
         }
         if (n.kind === 'ForEachStmt' && n.variable.name) {
           const key = n.variable.name.toLowerCase();
@@ -703,9 +741,8 @@ export class Service {
             });
           }
         }
-        eachChild(n, (c) => visitLocals(c, pipeTy));
-      };
-      visitLocals(body, undefined);
+        pushChildren(n, pipeTy);
+      }
     }
 
     return map;
@@ -772,7 +809,9 @@ export class Service {
     upstream: string | undefined,
     locals?: Map<string, LocalBinding>,
     enclosingClass?: ClassDecl,
+    depth = 0,
   ): string | undefined {
+    if (depth > 8) return undefined;
     if (stage.kind === 'CommandExpr') {
       const lower = stage.name.toLowerCase();
       if (PASS_THROUGH_CMDS.has(lower)) return upstream;
@@ -822,11 +861,11 @@ export class Service {
             if (last.kind === 'ExprStmt') retExpr = last.expr;
             else if (last.kind === 'ReturnStmt') retExpr = last.value;
             else if (last.kind === 'PipelineStmt') {
-              const pTy = this.inferPipelineStageType(open, last.elements, last.elements.length - 1, locals, enclosingClass, upstream);
+              const pTy = this.inferPipelineStageType(open, last.elements, last.elements.length - 1, locals, enclosingClass, upstream, depth + 1);
               return pTy ? unwrapElementType(pTy) : undefined;
             }
             if (retExpr) {
-              const t = this.inferExprType(open, retExpr, locals, 0, enclosingClass, upstream);
+              const t = this.inferExprType(open, retExpr, locals, depth + 1, enclosingClass, upstream);
               return t ? unwrapElementType(t) : undefined;
             }
           }
@@ -834,7 +873,7 @@ export class Service {
         return undefined;
       }
     }
-    const t = this.inferExprType(open, stage, locals, 0, enclosingClass, upstream);
+    const t = this.inferExprType(open, stage, locals, depth + 1, enclosingClass, upstream);
     return t ? unwrapElementType(t) : undefined;
   }
 
@@ -846,11 +885,13 @@ export class Service {
     locals?: Map<string, LocalBinding>,
     enclosingClass?: ClassDecl,
     pipelineType?: string,
+    depth = 0,
   ): string | undefined {
+    if (depth > 8) return undefined;
     let cur = pipelineType;
     const limit = Math.min(upToIdx, elements.length - 1);
     for (let i = 0; i <= limit; i++) {
-      cur = this.inferSinglePipelineStage(open, elements[i], cur, locals, enclosingClass);
+      cur = this.inferSinglePipelineStage(open, elements[i], cur, locals, enclosingClass, depth);
     }
     return cur;
   }
@@ -962,7 +1003,7 @@ export class Service {
         if (expr.expr) return this.inferExprType(open, expr.expr, locals, depth + 1, enclosingClass, pipelineType);
         if (expr.pipeline) {
           if (expr.pipeline.kind === 'PipelineStmt') {
-            return this.inferPipelineStageType(open, expr.pipeline.elements, expr.pipeline.elements.length - 1, locals, enclosingClass, pipelineType);
+            return this.inferPipelineStageType(open, expr.pipeline.elements, expr.pipeline.elements.length - 1, locals, enclosingClass, pipelineType, depth + 1);
           }
           if (expr.pipeline.kind === 'ExprStmt') {
             return this.inferExprType(open, expr.pipeline.expr, locals, depth + 1, enclosingClass, pipelineType);
@@ -977,7 +1018,7 @@ export class Service {
         if (!last) return undefined;
         if (last.kind === 'ExprStmt') return this.inferExprType(open, last.expr, locals, depth + 1, enclosingClass, pipelineType);
         if (last.kind === 'PipelineStmt') {
-          return this.inferPipelineStageType(open, last.elements, last.elements.length - 1, locals, enclosingClass, pipelineType);
+          return this.inferPipelineStageType(open, last.elements, last.elements.length - 1, locals, enclosingClass, pipelineType, depth + 1);
         }
         return undefined;
       }
@@ -1150,7 +1191,7 @@ export class Service {
         return undefined;
       }
       case 'PipelineExpr':
-        return this.inferPipelineStageType(open, expr.elements, expr.elements.length - 1, locals, enclosingClass, pipelineType);
+        return this.inferPipelineStageType(open, expr.elements, expr.elements.length - 1, locals, enclosingClass, pipelineType, depth + 1);
       default:
         return undefined;
     }
@@ -2381,37 +2422,42 @@ export class Service {
   /** Single-pass O(N) collector mapping each splatted HashtableExpr to its target command symbol within `open`. */
   private buildSplatBindingsInDoc(open: OpenDoc): Map<HashtableExpr, Sym> {
     const out = new Map<HashtableExpr, Sym>();
-    const scanScope = (scopeNode: AstNode) => {
-      const activeHt = new Map<string, HashtableExpr>();
-      const visit = (n: AstNode) => {
-        if (n !== scopeNode && (n.kind === 'FunctionDecl' || n.kind === 'ClassMethod' || n.kind === 'ClassDecl')) {
-          scanScope(n);
-          return;
+    const stack: Array<{ node: AstNode; activeHt: Map<string, HashtableExpr>; isScopeRoot: boolean }> = [
+      { node: open.doc.root, activeHt: new Map(), isScopeRoot: true },
+    ];
+    const scratch: AstNode[] = [];
+    while (stack.length > 0) {
+      const frame = stack.pop()!;
+      const n = frame.node;
+      let activeHt = frame.activeHt;
+      if (!frame.isScopeRoot && (n.kind === 'FunctionDecl' || n.kind === 'ClassMethod' || n.kind === 'ClassDecl')) {
+        activeHt = new Map();
+      }
+      if (n.kind === 'AssignStmt' && n.operator === '=') {
+        const tv = unwrapTargetVar(n.target);
+        if (tv && (!tv.scope || tv.scope.toLowerCase() === 'local')) {
+          const vk = tv.name.toLowerCase();
+          const ht = unwrapHashtableValue(n.value);
+          if (ht) activeHt.set(vk, ht);
+          else activeHt.delete(vk);
         }
-        if (n.kind === 'AssignStmt' && n.operator === '=') {
-          const tv = unwrapTargetVar(n.target);
-          if (tv && (!tv.scope || tv.scope.toLowerCase() === 'local')) {
-            const vk = tv.name.toLowerCase();
-            const ht = unwrapHashtableValue(n.value);
-            if (ht) activeHt.set(vk, ht);
-            else activeHt.delete(vk);
-          }
-        } else if (n.kind === 'CommandExpr' && n.name && !n.invocationOp) {
-          for (const arg of n.args) {
-            if (arg.isSplat && arg.value?.kind === 'VarExpr' && (!arg.value.scope || arg.value.scope.toLowerCase() === 'local')) {
-              const ht = activeHt.get(arg.value.name.toLowerCase());
-              if (ht && !out.has(ht)) {
-                const resolved = this.index.resolveCommand(n.name, open.doc.uri);
-                if (resolved) out.set(ht, resolved.sym);
-              }
+      } else if (n.kind === 'CommandExpr' && n.name && !n.invocationOp) {
+        for (const arg of n.args) {
+          if (arg.isSplat && arg.value?.kind === 'VarExpr' && (!arg.value.scope || arg.value.scope.toLowerCase() === 'local')) {
+            const ht = activeHt.get(arg.value.name.toLowerCase());
+            if (ht && !out.has(ht)) {
+              const resolved = this.index.resolveCommand(n.name, open.doc.uri);
+              if (resolved) out.set(ht, resolved.sym);
             }
           }
         }
-        eachChild(n, visit);
-      };
-      visit(scopeNode);
-    };
-    scanScope(open.doc.root);
+      }
+      scratch.length = 0;
+      eachChild(n, (c) => scratch.push(c));
+      for (let i = scratch.length - 1; i >= 0; i--) {
+        stack.push({ node: scratch[i], activeHt, isScopeRoot: false });
+      }
+    }
     return out;
   }
 
@@ -2596,23 +2642,33 @@ export class Service {
         }
       }
 
-      const visitMembers = (node: AstNode, parent: AstNode | undefined, curClass?: ClassDecl, curScope?: AstNode, pipeTy?: string) => {
+      const stack: Array<{ node: AstNode; parent?: AstNode; curClass?: ClassDecl; curScope: AstNode; pipeTy?: string }> = [
+        { node: open.doc.root, curScope: open.doc.root },
+      ];
+      const scratch: AstNode[] = [];
+      while (stack.length > 0) {
+        const { node, parent, curClass, curScope, pipeTy } = stack.pop()!;
         const nextClass = node.kind === 'ClassDecl' ? node : curClass;
         const nextScope = node.kind === 'FunctionDecl' || node.kind === 'ClassMethod'
           ? node
           : node.kind === 'ScriptBlockExpr' && node.body.paramBlock
             ? node.body
-            : (curScope ?? open.doc.root);
+            : curScope;
 
         if (node.kind === 'PipelineStmt' || node.kind === 'PipelineExpr') {
           const locals = this.localsIn(open, nextScope, nextClass);
+          const stagePipes: Array<string | undefined> = new Array(node.elements.length);
           let curPipe = pipeTy;
           for (let k = 0; k < node.elements.length; k++) {
-            const el = node.elements[k];
-            visitMembers(el, node, nextClass, nextScope, k > 0 ? curPipe : pipeTy);
-            curPipe = this.inferSinglePipelineStage(open, el, curPipe, locals, nextClass);
+            stagePipes[k] = k > 0 ? curPipe : pipeTy;
+            if (k + 1 < node.elements.length) {
+              curPipe = this.inferSinglePipelineStage(open, node.elements[k], curPipe, locals, nextClass);
+            }
           }
-          return;
+          for (let k = node.elements.length - 1; k >= 0; k--) {
+            stack.push({ node: node.elements[k], parent: node, curClass: nextClass, curScope: nextScope, pipeTy: stagePipes[k] });
+          }
+          continue;
         }
 
         if (node.kind === 'ClassDecl' && (!containerKey || relatedTypes.has(node.name.toLowerCase()))) {
@@ -2654,9 +2710,12 @@ export class Service {
         }
 
         const nextPipe = node.kind === 'CatchClause' ? 'errorrecord' : pipeTy;
-        eachChild(node, (c) => visitMembers(c, node, nextClass, nextScope, nextPipe));
-      };
-      visitMembers(open.doc.root, undefined, undefined, open.doc.root, undefined);
+        scratch.length = 0;
+        eachChild(node, (c) => scratch.push(c));
+        for (let i = scratch.length - 1; i >= 0; i--) {
+          stack.push({ node: scratch[i], parent: node, curClass: nextClass, curScope: nextScope, pipeTy: nextPipe });
+        }
+      }
       return out;
     }
 
@@ -2664,19 +2723,31 @@ export class Service {
       const symScope = sym.scope; // 'script' | 'global' | undefined
       // If another file declares its own script-level `$Var`, unscoped `$Var` in that file does NOT refer to `$global:Var`
       const initialShadowed = symScope === 'global' && open.doc.uri !== sym.uri && open.info.varsByKey.has(key);
-      const visitVar = (node: AstNode, parent: AstNode | undefined, shadowed: boolean, curClass?: ClassDecl) => {
+      const stack: Array<{ node: AstNode; parent?: AstNode; shadowed: boolean; curClass?: ClassDecl }> = [
+        { node: open.doc.root, shadowed: initialShadowed },
+      ];
+      const scratch: AstNode[] = [];
+      const pushChildren = (node: AstNode, nextShadowed: boolean, nextClass?: ClassDecl) => {
+        scratch.length = 0;
+        eachChild(node, (c) => scratch.push(c));
+        for (let i = scratch.length - 1; i >= 0; i--) {
+          stack.push({ node: scratch[i], parent: node, shadowed: nextShadowed, curClass: nextClass });
+        }
+      };
+      while (stack.length > 0) {
+        const { node, parent, shadowed, curClass } = stack.pop()!;
         const nextClass = node.kind === 'ClassDecl' ? node : curClass;
         if (node.kind === 'FunctionDecl' || node.kind === 'ClassMethod') {
           const fnLocals = this.localsIn(open, node, nextClass);
           const isShadowed = fnLocals.has(key);
-          eachChild(node, (c) => visitVar(c, node, shadowed || isShadowed, nextClass));
-          return;
+          pushChildren(node, shadowed || isShadowed, nextClass);
+          continue;
         }
         if (node.kind === 'ScriptBlockExpr' && node.body.paramBlock) {
           const sbLocals = this.localsIn(open, node.body, nextClass);
           const isShadowed = sbLocals.has(key);
-          eachChild(node, (c) => visitVar(c, node, shadowed || isShadowed, nextClass));
-          return;
+          pushChildren(node, shadowed || isShadowed, nextClass);
+          continue;
         }
         // Only match top-level script `param(...)` in the SAME file, never parameters in other files or functions
         if (node.kind === 'Parameter') {
@@ -2690,7 +2761,7 @@ export class Service {
           ) {
             out.push({ uri: open.doc.uri, start: node.nameSpan.start, end: node.nameSpan.end, isWrite: true });
           }
-          return;
+          continue;
         }
         if (node.kind === 'VarExpr' && node.name.toLowerCase() === key) {
           const sc = node.scope?.toLowerCase();
@@ -2704,9 +2775,8 @@ export class Service {
             out.push({ uri: open.doc.uri, start: node.start, end: node.end, isWrite });
           }
         }
-        eachChild(node, (c) => visitVar(c, node, shadowed, nextClass));
-      };
-      visitVar(open.doc.root, undefined, initialShadowed, undefined);
+        pushChildren(node, shadowed, nextClass);
+      }
       return out;
     }
 
@@ -2721,8 +2791,13 @@ export class Service {
       raw.push({ start, length: end - start, type, modifiers });
     };
 
-    const visit = (n: AstNode, parent: AstNode | undefined, paramSet: ReadonlySet<string>, writeVar?: VarExpr) => {
-      if (n.end < rangeStart || n.start > rangeEnd) return;
+    const stack: Array<{ node: AstNode; parent?: AstNode; paramSet: ReadonlySet<string>; writeVar?: VarExpr }> = [
+      { node: open.doc.root, paramSet: new Set() },
+    ];
+    const scratch: AstNode[] = [];
+    while (stack.length > 0) {
+      const { node: n, parent, paramSet, writeVar } = stack.pop()!;
+      if (n.end < rangeStart || n.start > rangeEnd) continue;
 
       let nextParams = paramSet;
       let nextWriteVar = writeVar;
@@ -2803,13 +2878,17 @@ export class Service {
       }
 
       if (n.kind === 'AssignStmt') {
-        visit(n.target, n, nextParams, nextWriteVar);
-        visit(n.value, n, nextParams, undefined);
+        stack.push({ node: n.value, parent: n, paramSet: nextParams, writeVar: undefined });
+        stack.push({ node: n.target, parent: n, paramSet: nextParams, writeVar: nextWriteVar });
       } else {
-        eachChild(n, (c) => visit(c, n, nextParams, n.kind === 'CastExpr' || n.kind === 'AttributedExpr' || n.kind === 'ParenExpr' ? nextWriteVar : undefined));
+        const childWriteVar = n.kind === 'CastExpr' || n.kind === 'AttributedExpr' || n.kind === 'ParenExpr' ? nextWriteVar : undefined;
+        scratch.length = 0;
+        eachChild(n, (c) => scratch.push(c));
+        for (let i = scratch.length - 1; i >= 0; i--) {
+          stack.push({ node: scratch[i], parent: n, paramSet: nextParams, writeVar: childWriteVar });
+        }
       }
-    };
-    visit(open.doc.root, undefined, new Set(), undefined);
+    }
 
     raw.sort((a, b) => a.start - b.start || b.length - a.length);
     const clean: SemanticTokenEntry[] = [];
@@ -2842,8 +2921,13 @@ export class Service {
       pipelineType?: string;
     }
 
-    const visit = (n: AstNode, parent: AstNode | undefined, ctx: WalkCtx) => {
-      if (n.end < rangeStart || n.start > rangeEnd) return;
+    const stack: Array<{ node: AstNode; parent?: AstNode; ctx: WalkCtx }> = [
+      { node: open.doc.root, ctx: { scope: open.doc.root } },
+    ];
+    const scratch: AstNode[] = [];
+    while (stack.length > 0) {
+      const { node: n, parent, ctx } = stack.pop()!;
+      if (n.end < rangeStart || n.start > rangeEnd) continue;
 
       let nextCtx = ctx;
       if (n.kind === 'ClassDecl') {
@@ -2855,10 +2939,12 @@ export class Service {
       } else if (n.kind === 'SwitchStmt') {
         const locals = this.localsIn(open, ctx.scope, ctx.cls);
         const subjType = unwrapElementType(this.inferExprType(open, n.subject, locals, 0, ctx.cls));
-        visit(n.subject, n, ctx);
         const clauseCtx = { ...ctx, pipelineType: subjType ?? ctx.pipelineType };
-        for (const c of n.clauses) visit(c, n, clauseCtx);
-        return;
+        for (let i = n.clauses.length - 1; i >= 0; i--) {
+          stack.push({ node: n.clauses[i], parent: n, ctx: clauseCtx });
+        }
+        stack.push({ node: n.subject, parent: n, ctx });
+        continue;
       } else if (n.kind === 'NamedBlock' && n.blockKind === 'process' && ctx.scope.kind === 'FunctionDecl') {
         const fnSym = open.info.byStart.get(ctx.scope.nameSpan.start);
         const pipeParam = fnSym?.params?.find((p) => p.valueFromPipeline && p.type);
@@ -2869,17 +2955,21 @@ export class Service {
         const pipeNode: PipelineStmt | PipelineExpr = n;
         const needPipe = opts.pipelineTypes || opts.variableTypes;
         const locals = needPipe ? this.localsIn(open, ctx.scope, ctx.cls) : undefined;
+        const stagePipes: Array<string | undefined> = new Array(pipeNode.elements.length);
         let curPipe = ctx.pipelineType;
         for (let k = 0; k < pipeNode.elements.length; k++) {
-          const el = pipeNode.elements[k];
-          if (el.end >= rangeStart && el.start <= rangeEnd) {
-            visit(el, pipeNode, { ...ctx, pipelineType: k > 0 && needPipe ? curPipe : ctx.pipelineType });
-          }
-          if (needPipe) {
-            curPipe = this.inferSinglePipelineStage(open, el, curPipe, locals, ctx.cls);
+          stagePipes[k] = k > 0 && needPipe ? curPipe : ctx.pipelineType;
+          if (needPipe && k + 1 < pipeNode.elements.length) {
+            curPipe = this.inferSinglePipelineStage(open, pipeNode.elements[k], curPipe, locals, ctx.cls);
           }
         }
-        return;
+        for (let k = pipeNode.elements.length - 1; k >= 0; k--) {
+          const el = pipeNode.elements[k];
+          if (el.end >= rangeStart && el.start <= rangeEnd) {
+            stack.push({ node: el, parent: pipeNode, ctx: { ...ctx, pipelineType: stagePipes[k] } });
+          }
+        }
+        continue;
       }
 
       if (opts.parameterNames !== 'none' && n.kind === 'CommandExpr' && n.name && !n.invocationOp && n.args.length > 0) {
@@ -2948,10 +3038,12 @@ export class Service {
         }
       }
 
-      eachChild(n, (c) => visit(c, n, nextCtx));
-    };
-
-    visit(open.doc.root, undefined, { scope: open.doc.root });
+      scratch.length = 0;
+      eachChild(n, (c) => scratch.push(c));
+      for (let i = scratch.length - 1; i >= 0; i--) {
+        stack.push({ node: scratch[i], parent: n, ctx: nextCtx });
+      }
+    }
     return out;
   }
 
@@ -2974,23 +3066,33 @@ export class Service {
   /** Outgoing function, cmdlet, and workspace method calls inside `sym`'s declaration body (pruning nested decls). */
   outgoingCalls(open: OpenDoc, sym: Sym): { target: Sym; span: Span }[] {
     const out: { target: Sym; span: Span }[] = [];
-    const visit = (n: AstNode, curClass?: ClassDecl, curScope?: AstNode, pipeTy?: string) => {
-      if (n.end < sym.start || n.start > sym.end) return;
+    const stack: Array<{ node: AstNode; curClass?: ClassDecl; curScope: AstNode; pipeTy?: string }> = [
+      { node: open.doc.root, curScope: open.doc.root },
+    ];
+    const scratch: AstNode[] = [];
+    while (stack.length > 0) {
+      const { node: n, curClass, curScope, pipeTy } = stack.pop()!;
+      if (n.end < sym.start || n.start > sym.end) continue;
       // Prune nested function/class declarations inside `sym`'s body so their calls are not attributed to `sym`
-      if (n.start > sym.start && (n.kind === 'FunctionDecl' || n.kind === 'ClassDecl')) return;
+      if (n.start > sym.start && (n.kind === 'FunctionDecl' || n.kind === 'ClassDecl')) continue;
 
       const nextClass = n.kind === 'ClassDecl' ? n : curClass;
-      const nextScope = n.kind === 'FunctionDecl' || n.kind === 'ClassMethod' ? n : (curScope ?? open.doc.root);
+      const nextScope = n.kind === 'FunctionDecl' || n.kind === 'ClassMethod' ? n : curScope;
 
       if (n.kind === 'PipelineStmt' || n.kind === 'PipelineExpr') {
         const locals = this.localsIn(open, nextScope, nextClass);
+        const stagePipes: Array<string | undefined> = new Array(n.elements.length);
         let curPipe = pipeTy;
         for (let k = 0; k < n.elements.length; k++) {
-          const el = n.elements[k];
-          visit(el, nextClass, nextScope, k > 0 ? curPipe : pipeTy);
-          curPipe = this.inferSinglePipelineStage(open, el, curPipe, locals, nextClass);
+          stagePipes[k] = k > 0 ? curPipe : pipeTy;
+          if (k + 1 < n.elements.length) {
+            curPipe = this.inferSinglePipelineStage(open, n.elements[k], curPipe, locals, nextClass);
+          }
         }
-        return;
+        for (let k = n.elements.length - 1; k >= 0; k--) {
+          stack.push({ node: n.elements[k], curClass: nextClass, curScope: nextScope, pipeTy: stagePipes[k] });
+        }
+        continue;
       }
 
       if (n.start >= sym.start && n.end <= sym.end) {
@@ -3015,9 +3117,12 @@ export class Service {
         }
       }
       const nextPipe = n.kind === 'CatchClause' ? 'errorrecord' : pipeTy;
-      eachChild(n, (c) => visit(c, nextClass, nextScope, nextPipe));
-    };
-    visit(open.doc.root, undefined, open.doc.root, undefined);
+      scratch.length = 0;
+      eachChild(n, (c) => scratch.push(c));
+      for (let i = scratch.length - 1; i >= 0; i--) {
+        stack.push({ node: scratch[i], curClass: nextClass, curScope: nextScope, pipeTy: nextPipe });
+      }
+    }
     return out;
   }
 
@@ -3033,18 +3138,26 @@ export class Service {
 
     const scanBody = (body: AstNode, callerSym: Sym, scopeNode: AstNode, curClass?: ClassDecl) => {
       const locals = this.localsIn(open, scopeNode, curClass);
-      const scan = (inner: AstNode, pipeTy: string | undefined) => {
+      const scanStack: Array<{ node: AstNode; pipeTy: string | undefined }> = [{ node: body, pipeTy: undefined }];
+      const scanScratch: AstNode[] = [];
+      while (scanStack.length > 0) {
+        const { node: inner, pipeTy } = scanStack.pop()!;
         if (inner !== body && (inner.kind === 'FunctionDecl' || inner.kind === 'ClassMethod' || inner.kind === 'ClassDecl')) {
-          return;
+          continue;
         }
         if (inner.kind === 'PipelineStmt' || inner.kind === 'PipelineExpr') {
+          const stagePipes: Array<string | undefined> = new Array(inner.elements.length);
           let curPipe = pipeTy;
           for (let k = 0; k < inner.elements.length; k++) {
-            const el = inner.elements[k];
-            scan(el, k > 0 ? curPipe : pipeTy);
-            curPipe = this.inferSinglePipelineStage(open, el, curPipe, locals, curClass);
+            stagePipes[k] = k > 0 ? curPipe : pipeTy;
+            if (k + 1 < inner.elements.length) {
+              curPipe = this.inferSinglePipelineStage(open, inner.elements[k], curPipe, locals, curClass);
+            }
           }
-          return;
+          for (let k = inner.elements.length - 1; k >= 0; k--) {
+            scanStack.push({ node: inner.elements[k], pipeTy: stagePipes[k] });
+          }
+          continue;
         }
         if ((target.kind === 'function' || target.kind === 'filter') && inner.kind === 'CommandExpr' && !inner.invocationOp) {
           const cmdKey = inner.name.includes('\\') ? inner.name.slice(inner.name.indexOf('\\') + 1).toLowerCase() : inner.name.toLowerCase();
@@ -3067,12 +3180,18 @@ export class Service {
           }
         }
         const nextPipe = inner.kind === 'CatchClause' ? 'errorrecord' : pipeTy;
-        eachChild(inner, (c) => scan(c, nextPipe));
-      };
-      scan(body, undefined);
+        scanScratch.length = 0;
+        eachChild(inner, (c) => scanScratch.push(c));
+        for (let i = scanScratch.length - 1; i >= 0; i--) {
+          scanStack.push({ node: scanScratch[i], pipeTy: nextPipe });
+        }
+      }
     };
 
-    const walkCallers = (n: AstNode, curClass?: ClassDecl) => {
+    const callerStack: Array<{ node: AstNode; curClass?: ClassDecl }> = [{ node: open.doc.root }];
+    const callerScratch: AstNode[] = [];
+    while (callerStack.length > 0) {
+      const { node: n, curClass } = callerStack.pop()!;
       const nextClass = n.kind === 'ClassDecl' ? n : curClass;
       if (n.kind === 'FunctionDecl') {
         const callerSym = open.info.byStart.get(n.nameSpan.start);
@@ -3081,9 +3200,12 @@ export class Service {
         const callerSym = open.info.byStart.get(n.nameSpan.start);
         if (callerSym) scanBody(n.body, callerSym, n, nextClass);
       }
-      eachChild(n, (c) => walkCallers(c, nextClass));
-    };
-    walkCallers(open.doc.root, undefined);
+      callerScratch.length = 0;
+      eachChild(n, (c) => callerScratch.push(c));
+      for (let i = callerScratch.length - 1; i >= 0; i--) {
+        callerStack.push({ node: callerScratch[i], curClass: nextClass });
+      }
+    }
     return out;
   }
 

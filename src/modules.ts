@@ -20,8 +20,8 @@ type ModNode =
   | { kind: 'exportsGroup'; manifest: ManifestInfo; moduleDir: string }
   | { kind: 'exportFn'; name: string; moduleDir: string; manifestUri: string; idx: number }
   | { kind: 'scriptsRoot'; dir: string; label: string }
-  | { kind: 'folder'; path: string; name: string }
-  | { kind: 'file'; path: string; name: string };
+  | { kind: 'folder'; path: string; name: string; scopeId: string }
+  | { kind: 'file'; path: string; name: string; scopeId: string };
 
 export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[] {
   const emitter = new vscode.EventEmitter<ModNode | undefined>();
@@ -115,7 +115,7 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
       }
       if (node.kind === 'folder') {
         const item = new vscode.TreeItem(node.name, vscode.TreeItemCollapsibleState.Collapsed);
-        item.id = `folder:${node.path}`;
+        item.id = `folder:${node.scopeId}:${node.path}`;
         item.iconPath = new vscode.ThemeIcon('folder');
         item.contextValue = 'openps.folder';
         item.resourceUri = vscode.Uri.file(node.path);
@@ -123,7 +123,7 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
       }
       const uri = vscode.Uri.file(node.path);
       const item = new vscode.TreeItem(node.name, vscode.TreeItemCollapsibleState.None);
-      item.id = `file:${node.path}`;
+      item.id = `file:${node.scopeId}:${node.path}`;
       item.resourceUri = uri;
       if (/\.tests\.ps1$/i.test(node.name)) {
         item.contextValue = 'openps.testFile';
@@ -182,14 +182,13 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
           .filter((f) => f !== '*')
           .map((name, idx): ModNode => ({ kind: 'exportFn', name, moduleDir: node.moduleDir, manifestUri: node.manifest.uri, idx }));
       }
-      const dirPath = node.kind === 'module'
-        ? node.dir
+      if (node.kind !== 'module' && node.kind !== 'scriptsRoot' && node.kind !== 'folder') return [];
+      const dirPath = node.kind === 'folder' ? node.path : node.dir;
+      const scopeId = node.kind === 'module'
+        ? node.manifestUri
         : node.kind === 'scriptsRoot'
           ? node.dir
-          : node.kind === 'folder'
-            ? node.path
-            : undefined;
-      if (!dirPath) return [];
+          : node.scopeId;
 
       const out: ModNode[] = [];
       if (node.kind === 'module') {
@@ -232,8 +231,8 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
         }
         dirs.sort((a, b) => a.name.localeCompare(b.name));
         files.sort((a, b) => a.name.localeCompare(b.name));
-        for (const d of dirs) out.push({ kind: 'folder', path: d.path, name: d.name });
-        for (const f of files) out.push({ kind: 'file', path: f.path, name: f.name });
+        for (const d of dirs) out.push({ kind: 'folder', path: d.path, name: d.name, scopeId });
+        for (const f of files) out.push({ kind: 'file', path: f.path, name: f.name, scopeId });
       } catch {
         // Ignore unreadable folder
       }

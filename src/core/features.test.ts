@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { detachString } from './ast';
 import { codeActions, expandAllAliases, organizeUsings } from './actions';
 import { checkDoc, DIAGNOSTIC_CODES } from './checks';
 import { compileErrors } from './compile';
@@ -24,7 +25,8 @@ import {
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson } from './profile';
 import { documentLinks, foldingRanges, selectionRanges, todoMatches } from './ranges';
 import { checkRuntimeCompatibility, classifyRuntimePath, decodeTextBuffer, escapePsSingle, findBestMatchingRuntime, formatRunCommand, formatRuntimeLabel, nextExecutableLine, parsePwshVersionOutput, sideBySideSearchDirs, sortRuntimes, splitPsArgs, stripClixml, wellKnownRuntimePaths, type PsRuntimeInfo } from './runtime';
-import { openDoc } from './service';
+import { openDoc, Service } from './service';
+import { normalizeTypeName } from './symbols';
 import { parseScriptAnalyzerJson, rewriteEdits } from './tools';
 import { effectiveTargetVersion, effectiveTargetVersionInfo, parsePsVersion, versionErrors } from './versions';
 import { mayMention, wordFilter } from './words';
@@ -846,5 +848,75 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     const reqDesk = parseRequires(parse('#Requires -PSEdition Desktop\n').comments);
     expect(checkRuntimeCompatibility(installed[2], reqDesk).compatible).toBe(false);
     expect(findBestMatchingRuntime(installed, reqDesk)?.edition).toBe('Desktop');
+  });
+
+  it('hardens Service walkers, glob NFA, type normalization, Speedscope parser, DAP stream drain, and Index.clear against crashes/ReDoS/leaks', () => {
+    // 1. All iterative Service walkers + Pester discovery survive 8,000-deep left-associative binary chain without stack overflow
+    const deepExpr = '1' + ' + 1'.repeat(8000);
+    const deepSrc = `function Get-Deep { param($p) $x = ${deepExpr}; $x }\nclass Box { [int] Eval() { return ${deepExpr} } }\n$b = [Box]::new()\n$b.Eval()\nGet-Deep -p 1\n`;
+    const deepOpen = openDoc('file:///deep.ps1', deepSrc);
+    const idx = new Index();
+    idx.set(deepOpen.info);
+    const svc = new Service(idx);
+    expect(svc.localsIn(deepOpen, deepOpen.doc.root).size).toBeGreaterThanOrEqual(1);
+    expect(svc.semanticTokens(deepOpen).length).toBeGreaterThan(0);
+    expect(svc.inlayHints(deepOpen, 0, deepSrc.length, { parameterNames: 'all', variableTypes: true, pipelineTypes: true })).toBeDefined();
+    const fnSym = deepOpen.info.symbols.find((s) => s.name === 'Get-Deep')!;
+    const methodSym = deepOpen.info.symbols.find((s) => s.kind === 'method' && s.name === 'Eval')!;
+    const varSym = deepOpen.info.symbols.find((s) => s.kind === 'variable' && s.name === 'b')!;
+    const paramOff = deepSrc.indexOf('$p') + 1;
+    const paramTarget = svc.resolve(deepOpen, paramOff)!;
+    expect(svc.referencesInDoc(deepOpen, paramTarget).length).toBeGreaterThanOrEqual(2);
+    expect(svc.referencesInDoc(deepOpen, { kind: 'sym', sym: methodSym, span: { start: 0, end: 1 } }).length).toBeGreaterThanOrEqual(2);
+    expect(svc.referencesInDoc(deepOpen, { kind: 'sym', sym: varSym, span: { start: 0, end: 1 } }).length).toBeGreaterThanOrEqual(2);
+    expect(svc.outgoingCalls(deepOpen, fnSym)).toEqual([]);
+    expect(svc.incomingCallsInDoc(deepOpen, fnSym)).toEqual([]);
+    expect(discoverPesterTests(deepOpen.doc)).toEqual([]);
+
+    // 2. Glob NFA avoids exponential ReDoS and deep brace stack overflow while preserving glob matching
+    const tGlob = performance.now();
+    const evilGlob = globToRegExp('*a'.repeat(20) + 'b');
+    expect(evilGlob.test('a'.repeat(60))).toBe(false);
+    expect(globToRegExp('{'.repeat(5000) + 'a' + '}'.repeat(5000)).test('a')).toBe(false);
+    expect(performance.now() - tGlob).toBeLessThan(100);
+    const normalGlob = globToRegExp('**/{foo,bar}/*.ps1');
+    expect(normalGlob.test('src/foo/test.ps1')).toBe(true);
+    expect(normalGlob.test('src/baz/test.ps1')).toBe(false);
+
+    // 3. normalizeTypeName caps deeply nested generic/array types cleanly
+    const deepType = 'A['.repeat(5000) + 'int' + ']'.repeat(5000);
+    expect(typeof normalizeTypeName(deepType)).toBe('string');
+
+    // 4. Malformed Speedscope JSON (null samples/events/frames) never throws
+    expect(parseProfileJson(JSON.stringify({
+      shared: { frames: [null, { name: 'Ok', file: 'a.ps1', line: 1 }] },
+      profiles: [{ type: 'sampled', unit: 'milliseconds', samples: [null, [1]], weights: [5, 10] }],
+    }))?.functions.length).toBe(1);
+    expect(parseProfileJson(JSON.stringify({
+      shared: { frames: [{ name: 'Ok', file: 'a.ps1', line: 1 }] },
+      profiles: [{ type: 'evented', unit: 'milliseconds', events: [null, { type: 'O', at: 0, frame: 0 }, { type: 'C', at: 5, frame: 0 }] }],
+    }))?.functions.length).toBe(1);
+
+    // 5. DAP bootstrap drains runspace streams with ReadAll() instead of retaining all emitted objects
+    const dapBoot = buildDebugBootstrap({ port: 9999, token: 'tok', scriptPath: 'a.ps1', breakpoints: [] });
+    expect(dapBoot).toContain('$__outCol.ReadAll()');
+    expect(dapBoot).toContain('Streams.Error.ReadAll()');
+
+    // 6. Linear-time URL link trimming, CLIXML stripping, unicode escape version check, and large hashtable formatting
+    const tLin = performance.now();
+    const urlDoc = parse('# https://example.com/' + '('.repeat(4000) + '\n');
+    expect(documentLinks(urlDoc).length).toBe(1);
+    expect(stripClixml('#< CLIXML\n' + '<S S="Error">'.repeat(2000))).toBeDefined();
+    expect(versionErrors(parse(`"${'`u{'.repeat(2000)}"`), parsePsVersion('5.1'))).toBeDefined();
+    const bigHt = '@{\n' + Array.from({ length: 1500 }, (_, i) => `    k${i} = ${i}`).join('\n') + '\n}';
+    expect(formatPowerShell(bigHt, { tabSize: 4, insertSpaces: true, alignProperties: true })).toBeDefined();
+    expect(performance.now() - tLin).toBeLessThan(1000);
+
+    // 7. detachString and Index.clear release references cleanly
+    const parent = 'x'.repeat(10_000) + 'Get-SampleName';
+    expect(detachString(parent.slice(10_000))).toBe('Get-SampleName');
+    idx.clear();
+    expect(idx.files.size).toBe(0);
+    expect(idx.symbolCount).toBe(0);
   });
 });

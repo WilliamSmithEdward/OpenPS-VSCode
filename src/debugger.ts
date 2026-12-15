@@ -6,15 +6,16 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
 import { buildDebugBootstrap, toLocalPath, toRemotePath, type PathMapping } from './core/dap';
 import { parse } from './core/parser';
 import { stripClixml } from './core/runtime';
-import { activeFolder, psFileOf, resolvePowerShellExecutable } from './launchpad';
+import { activeFolder, attachExitGrace, killProcessTree, psFileOf, removeTempDirSync, resolvePowerShellExecutable } from './launchpad';
 import type { Workspace } from './workspace';
 
 const MAX_BRIDGE_BUF_BYTES = 4 * 1024 * 1024;
@@ -88,8 +89,11 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
   private readonly openSockets = new Set<Socket>();
   private authenticated = false;
   private terminated = false;
+  private disposed = false;
   private bridgeExitCode: number | undefined;
   private sessionToken = '';
+  private tempDir: string | undefined;
+  private clearExitGrace: (() => void) | undefined;
   private readonly breakpoints = new Map<string, { path: string; specs: Array<{ line: number; condition?: string }> }>();
   private pendingInitBps: Array<{ file: string; breakpoints: Array<{ line: number; condition?: string }> }> = [];
   private pendingLaunchReq: DapMessage | undefined;
@@ -105,7 +109,10 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
   private readonly pendingEvals = new Map<number, { req: DapMessage; timer: NodeJS.Timeout }>();
   private readonly pendingExpands = new Map<number, { req: DapMessage; timer: NodeJS.Timeout }>();
 
+  constructor(private readonly onDisposeCb?: () => void) {}
+
   private emit(msg: Omit<DapMessage, 'seq'>): void {
+    if (this.disposed) return;
     this.sendEmitter.fire({ ...msg, seq: this.seq++ } as vscode.DebugProtocolMessage);
   }
 
@@ -130,9 +137,33 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
     this.event('terminated');
   }
 
+  private failPendingRequests(reason: string): void {
+    for (const p of this.pendingEvals.values()) {
+      clearTimeout(p.timer);
+      this.respond(p.req, undefined, reason);
+    }
+    this.pendingEvals.clear();
+    for (const p of this.pendingExpands.values()) {
+      clearTimeout(p.timer);
+      this.respond(p.req, { variables: [] });
+    }
+    this.pendingExpands.clear();
+  }
+
   private sendBridge(payload: Record<string, unknown>): void {
-    if (this.socket && this.authenticated && !this.socket.destroyed) {
-      this.socket.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    const sock = this.socket;
+    if (sock && this.authenticated && !sock.destroyed && sock.writable) {
+      try {
+        sock.write(`${JSON.stringify(payload)}\n`, 'utf8', (err) => {
+          if (err && sock === this.socket) {
+            this.socket = undefined;
+            this.authenticated = false;
+            this.failPendingRequests('Debug connection closed.');
+          }
+        });
+      } catch {
+        // Ignore write race on closing socket
+      }
     }
   }
 
@@ -314,6 +345,10 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       const scriptUri = vscode.Uri.file(script);
       const runtimeScopeUri = vscode.workspace.getWorkspaceFolder(scriptUri)?.uri ?? vscode.Uri.file(cwd);
       const rt = configuredExe ? { executable: configuredExe } : await resolvePowerShellExecutable(runtimeScopeUri);
+      if (this.disposed || this.terminated) {
+        this.cleanup();
+        return;
+      }
       if (!rt) {
         this.respond(req, undefined, 'No PowerShell runtime found.');
         this.emitTerminated();
@@ -332,6 +367,11 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         });
         sock.on('close', () => {
           this.openSockets.delete(sock);
+          if (sock === this.socket) {
+            this.socket = undefined;
+            this.authenticated = false;
+            this.failPendingRequests('Debug connection closed.');
+          }
         });
         // Only allow a single authenticated debuggee socket
         if (this.socket && this.authenticated) {
@@ -360,6 +400,10 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         this.server!.once('error', rej);
         this.server!.listen(0, '127.0.0.1', () => res());
       });
+      if (this.disposed || this.terminated || !this.server) {
+        this.cleanup();
+        return;
+      }
       this.server.on('error', () => { /* keep server error handler attached after listen */ });
 
       const addr = this.server.address();
@@ -367,6 +411,10 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       const mappedScript = toRemotePath(script, this.pathMappings);
       const stopOnEntry = Boolean(args.stopOnEntry);
       const stopOnEntryLine = stopOnEntry ? await findFirstExecutableLine(script) : undefined;
+      if (this.disposed || this.terminated) {
+        this.cleanup();
+        return;
+      }
 
       // Queue initial breakpoints to send over TCP right after `hello` (never hits Windows 32KB command-line limit)
       const bpByFile = new Map<string, { file: string; breakpoints: Array<{ line: number; condition?: string }> }>();
@@ -396,10 +444,23 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         stopOnEntryLine,
         deferBreakpoints: true,
       });
-      const encoded = Buffer.from(bootstrap, 'utf16le').toString('base64');
+
+      // Run via private temp -File script (UTF-8 with BOM for PS 5.1 Unicode paths) so launch never exceeds Windows 32KB CreateProcess limit
+      const debugDir = await mkdtemp(join(tmpdir(), 'openps-debug-'));
+      this.tempDir = debugDir;
+      if (this.disposed || this.terminated) {
+        this.cleanup();
+        return;
+      }
+      const bootstrapPath = join(debugDir, 'bootstrap.ps1');
+      await writeFile(bootstrapPath, `\uFEFF${bootstrap}`, { encoding: 'utf8', mode: 0o600 });
+      if (this.disposed || this.terminated) {
+        this.cleanup();
+        return;
+      }
 
       this.handshakeTimer = setTimeout(() => {
-        if (!this.authenticated) {
+        if (!this.authenticated && !this.disposed) {
           this.event('output', { category: 'stderr', output: 'OpenPS debugger timed out waiting for PowerShell runspace handshake.\n' });
           this.cleanup();
           this.emitTerminated();
@@ -409,18 +470,21 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       const extraEnv = args.env && typeof args.env === 'object' ? (args.env as Record<string, string>) : {};
       const outDecoder = new StringDecoder('utf8');
       const errDecoder = new StringDecoder('utf8');
-      this.proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
+      const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-File', bootstrapPath], {
         cwd,
         env: { ...process.env, ...extraEnv },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
         windowsHide: true,
       });
+      this.proc = proc;
 
-      this.proc.stdout?.on('data', (d: Buffer) => this.event('output', { category: 'stdout', output: outDecoder.write(d) }));
-      this.proc.stderr?.on('data', (d: Buffer) => {
-        const txt = stripClixml(errDecoder.write(d));
-        if (txt) this.event('output', { category: 'stderr', output: txt.endsWith('\n') ? txt : `${txt}\n` });
-      });
-      this.proc.on('exit', (code) => {
+      let procFinalized = false;
+      const finalizeProc = (code: number | null) => {
+        if (procFinalized) return;
+        procFinalized = true;
+        this.clearExitGrace?.();
+        this.clearExitGrace = undefined;
         const remOut = outDecoder.end();
         if (remOut) this.event('output', { category: 'stdout', output: remOut });
         const remErr = stripClixml(errDecoder.end());
@@ -428,8 +492,20 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         this.event('exited', { exitCode: this.bridgeExitCode ?? code ?? 0 });
         this.cleanup();
         this.emitTerminated();
+      };
+
+      proc.stdout?.on('data', (d: Buffer) => this.event('output', { category: 'stdout', output: outDecoder.write(d) }));
+      proc.stderr?.on('data', (d: Buffer) => {
+        const txt = stripClixml(errDecoder.write(d));
+        if (txt) this.event('output', { category: 'stderr', output: txt.endsWith('\n') ? txt : `${txt}\n` });
       });
-      this.proc.on('error', (err) => {
+      this.clearExitGrace = attachExitGrace(proc, (code) => finalizeProc(code));
+      proc.on('close', (code) => finalizeProc(code));
+      proc.on('error', (err) => {
+        if (procFinalized) return;
+        procFinalized = true;
+        this.clearExitGrace?.();
+        this.clearExitGrace = undefined;
         this.event('output', { category: 'stderr', output: `${err.message}\n` });
         this.cleanup();
         this.emitTerminated();
@@ -472,6 +548,9 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
             clearTimeout(this.handshakeTimer);
             this.handshakeTimer = undefined;
           }
+          // Stop accepting additional bridge connections once the debuggee authenticates
+          try { this.server?.close(); } catch { /* ignore */ }
+          this.server = undefined;
           // Send initial breakpoints over TCP and start execution
           for (const bpGroup of this.pendingInitBps) {
             this.sendBridge({ cmd: 'setBreakpoints', file: bpGroup.file, breakpoints: bpGroup.breakpoints });
@@ -539,21 +618,20 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       clearTimeout(this.handshakeTimer);
       this.handshakeTimer = undefined;
     }
-    for (const p of this.pendingEvals.values()) {
-      clearTimeout(p.timer);
-      this.respond(p.req, undefined, 'Debug session ended.');
-    }
-    this.pendingEvals.clear();
-    for (const p of this.pendingExpands.values()) {
-      clearTimeout(p.timer);
-      this.respond(p.req, { variables: [] });
-    }
-    this.pendingExpands.clear();
+    this.clearExitGrace?.();
+    this.clearExitGrace = undefined;
+    this.failPendingRequests('Debug session ended.');
     if (this.proc) {
-      this.proc.removeAllListeners('exit');
-      this.proc.removeAllListeners('error');
-      try { this.proc.kill(); } catch { /* ignore */ }
+      const proc = this.proc;
       this.proc = undefined;
+      proc.removeAllListeners('exit');
+      proc.removeAllListeners('close');
+      proc.removeAllListeners('error');
+      // Keep a no-op error listener attached so async spawn errors never crash the Extension Host
+      proc.on('error', () => {});
+      proc.stdout?.removeAllListeners('data');
+      proc.stderr?.removeAllListeners('data');
+      killProcessTree(proc);
     }
     for (const s of this.openSockets) {
       try { s.destroy(); } catch { /* ignore */ }
@@ -564,18 +642,29 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
     this.authenticated = false;
     try { this.server?.close(); } catch { /* ignore */ }
     this.server = undefined;
+    if (this.tempDir) {
+      const dir = this.tempDir;
+      this.tempDir = undefined;
+      removeTempDirSync(dir);
+    }
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.onDisposeCb?.();
     this.cleanup();
     this.sendEmitter.dispose();
   }
 }
 
 export function registerDebugger(workspace: Workspace): vscode.Disposable[] {
+  const activeSessions = new Set<PowerShellDebugSession>();
   const factory = vscode.debug.registerDebugAdapterDescriptorFactory('openps', {
     createDebugAdapterDescriptor() {
-      return new vscode.DebugAdapterInlineImplementation(new PowerShellDebugSession());
+      const session = new PowerShellDebugSession(() => activeSessions.delete(session));
+      activeSessions.add(session);
+      return new vscode.DebugAdapterInlineImplementation(session);
     },
   });
 
@@ -695,5 +784,10 @@ export function registerDebugger(workspace: Workspace): vscode.Disposable[] {
     });
   });
 
-  return [factory, configProvider, inlineValues, debugFileCmd];
+  const disposeSessions = new vscode.Disposable(() => {
+    for (const s of [...activeSessions]) s.dispose();
+    activeSessions.clear();
+  });
+
+  return [factory, configProvider, inlineValues, debugFileCmd, disposeSessions];
 }

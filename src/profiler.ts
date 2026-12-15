@@ -4,15 +4,16 @@
  * Supports OpenPS JSON and Speedscope JSON (`sampled` and `evented`) profiles.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
 import { walk } from './core/ast';
 import { parse } from './core/parser';
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson, type ProfileCaller, type ProfileData, type ProfileFunction } from './core/profile';
 import { stripClixml } from './core/runtime';
-import { activeFolder, psFileOf, resolvePowerShellExecutable } from './launchpad';
+import { activeFolder, attachExitGrace, killProcessTree, psFileOf, removeTempDirSync, resolvePowerShellExecutable } from './launchpad';
 
 const EXECUTABLE_STMT_KINDS = new Set([
   'ExprStmt', 'PipelineStmt', 'PipelineChainStmt', 'AssignStmt',
@@ -71,8 +72,10 @@ export function registerProfiler(): ProfilerController {
   const emitter = new vscode.EventEmitter<ProfileRow | undefined>();
   const shown = new Map<string, string[]>();
   const activeProcs = new Set<ChildProcess>();
+  const activeTempDirs = new Set<string>();
   let current: ProfileData | undefined;
   let order: 'inclusive' | 'self' = 'inclusive';
+  let disposed = false;
 
   const hotDec = vscode.window.createTextEditorDecorationType({
     after: {
@@ -89,6 +92,7 @@ export function registerProfiler(): ProfilerController {
   });
 
   const updateDecorations = () => {
+    if (disposed) return;
     shown.clear();
     for (const editor of vscode.window.visibleTextEditors) {
       if (!current || editor.document.languageId !== 'powershell') {
@@ -137,6 +141,7 @@ export function registerProfiler(): ProfilerController {
   };
 
   const loadProfileText = (text: string): boolean => {
+    if (disposed) return false;
     const parsed = parseProfileJson(text);
     if (!parsed) return false;
     current = parsed;
@@ -237,6 +242,7 @@ export function registerProfiler(): ProfilerController {
     if (doc.isDirty) await doc.save();
 
     const rt = await resolvePowerShellExecutable(uri);
+    if (disposed) return;
     if (!rt) {
       void vscode.window.showErrorMessage(vscode.l10n.t('No PowerShell runtime found. Configure openps.powershell.executable.'));
       return;
@@ -246,65 +252,93 @@ export function registerProfiler(): ProfilerController {
     const execLines = collectExecutableLines(doc.getText(), uri.toString(), 400);
 
     const runDir = await mkdtemp(join(tmpdir(), 'openps-profile-'));
-    const outPath = join(runDir, 'profile.json');
-    const psSrc = buildProfileBootstrap(uri.fsPath, outPath, execLines);
-    const encoded = Buffer.from(psSrc, 'utf16le').toString('base64');
-
-    let stderrOut = '';
-    let cancelled = false;
-    const targetCwd = (vscode.workspace.getWorkspaceFolder(uri) ?? activeFolder())?.uri.fsPath;
-    await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Profiling {0}...', basename(uri.fsPath)), cancellable: true },
-      async (_prog, token) => {
-        await new Promise<void>((res) => {
-          const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
-            cwd: targetCwd,
-            stdio: ['ignore', 'ignore', 'pipe'],
-            windowsHide: true,
-          });
-          activeProcs.add(proc);
-          const cancelSub = token.onCancellationRequested(() => {
-            cancelled = true;
-            try { proc.kill(); } catch { /* ignore */ }
-          });
-          proc.stderr?.on('data', (d: Buffer) => {
-            if (stderrOut.length < 4096) stderrOut += d.toString('utf8');
-          });
-          const done = () => {
-            cancelSub.dispose();
-            activeProcs.delete(proc);
-            res();
-          };
-          proc.on('close', done);
-          proc.on('error', (err) => { stderrOut += err.message; done(); });
-        });
-      },
-    );
-
+    activeTempDirs.add(runDir);
     try {
-      if (cancelled) return;
-      const jsonText = await readFile(outPath, 'utf8');
-      const parsed = parseProfileJson(jsonText);
-      if (parsed && parsed.functions.length > 0 && loadProfileText(jsonText)) {
-        void vscode.commands.executeCommand('openps.profile.focus');
-      } else {
-        const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
-        void vscode.window.showWarningMessage(
-          detail
-            ? vscode.l10n.t('Profiling finished with no samples recorded ({0}).', detail)
-            : vscode.l10n.t('Profiling finished with no samples recorded.'),
-        );
-      }
-    } catch {
-      if (!cancelled) {
-        const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
-        void vscode.window.showWarningMessage(
-          detail
-            ? vscode.l10n.t('No profile output was produced: {0}', detail)
-            : vscode.l10n.t('No profile output was produced.'),
-        );
+      if (disposed) return;
+      const outPath = join(runDir, 'profile.json');
+      const bootstrapPath = join(runDir, 'profile.ps1');
+      const psSrc = buildProfileBootstrap(uri.fsPath, outPath, execLines);
+      await writeFile(bootstrapPath, `\uFEFF${psSrc}`, { encoding: 'utf8', mode: 0o600 });
+      if (disposed) return;
+
+      let stderrOut = '';
+      let cancelled = false;
+      const targetCwd = (vscode.workspace.getWorkspaceFolder(uri) ?? activeFolder())?.uri.fsPath;
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Profiling {0}...', basename(uri.fsPath)), cancellable: true },
+        async (_prog, token) => {
+          await new Promise<void>((res) => {
+            if (disposed || token.isCancellationRequested) {
+              cancelled = true;
+              res();
+              return;
+            }
+            const errDec = new StringDecoder('utf8');
+            let settled = false;
+            const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-File', bootstrapPath], {
+              cwd: targetCwd,
+              stdio: ['ignore', 'ignore', 'pipe'],
+              detached: process.platform !== 'win32',
+              windowsHide: true,
+            });
+            activeProcs.add(proc);
+            const cancelSub = token.onCancellationRequested(() => {
+              cancelled = true;
+              killProcessTree(proc);
+            });
+            let clearGrace: (() => void) | undefined;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearGrace?.();
+              cancelSub.dispose();
+              activeProcs.delete(proc);
+              proc.stderr?.removeAllListeners('data');
+              const rem = errDec.end();
+              if (rem && stderrOut.length < 4096) stderrOut += rem.slice(0, 4096 - stderrOut.length);
+              res();
+            };
+            clearGrace = attachExitGrace(proc, () => done());
+            proc.stderr?.on('data', (d: Buffer) => {
+              const chunk = errDec.write(d);
+              if (stderrOut.length < 4096) stderrOut += chunk.slice(0, 4096 - stderrOut.length);
+            });
+            proc.on('close', done);
+            proc.on('error', (err) => {
+              if (stderrOut.length < 4096) stderrOut += err.message.slice(0, 4096 - stderrOut.length);
+              done();
+            });
+          });
+        },
+      );
+
+      if (disposed || cancelled) return;
+      try {
+        const jsonText = await readFile(outPath, 'utf8');
+        if (disposed) return;
+        const parsed = parseProfileJson(jsonText);
+        if (parsed && parsed.functions.length > 0 && loadProfileText(jsonText)) {
+          void vscode.commands.executeCommand('openps.profile.focus');
+        } else {
+          const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
+          void vscode.window.showWarningMessage(
+            detail
+              ? vscode.l10n.t('Profiling finished with no samples recorded ({0}).', detail)
+              : vscode.l10n.t('Profiling finished with no samples recorded.'),
+          );
+        }
+      } catch {
+        if (!disposed && !cancelled) {
+          const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
+          void vscode.window.showWarningMessage(
+            detail
+              ? vscode.l10n.t('No profile output was produced: {0}', detail)
+              : vscode.l10n.t('No profile output was produced.'),
+          );
+        }
       }
     } finally {
+      activeTempDirs.delete(runDir);
       await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
@@ -347,10 +381,12 @@ export function registerProfiler(): ProfilerController {
       closeCmd,
       vscode.window.onDidChangeVisibleTextEditors(() => updateDecorations()),
       new vscode.Disposable(() => {
-        for (const p of activeProcs) {
-          try { p.kill(); } catch { /* ignore */ }
-        }
+        disposed = true;
+        shown.clear();
+        for (const p of activeProcs) killProcessTree(p);
         activeProcs.clear();
+        for (const tmp of activeTempDirs) removeTempDirSync(tmp);
+        activeTempDirs.clear();
       }),
     ],
   };

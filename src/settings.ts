@@ -310,13 +310,19 @@ export function registerSettingsPage(): SettingsController {
   const postState = (): void => {
     if (!panel) return;
     const { values, modified } = readState();
-    void panel.webview.postMessage({
+    void Promise.resolve(panel.webview.postMessage({
       type: 'state',
       scope,
       hasWorkspace: (vscode.workspace.workspaceFolders?.length ?? 0) > 0,
       values,
       modified,
-    });
+    })).catch(() => undefined);
+  };
+
+  let panelSubs: vscode.Disposable[] = [];
+  const disposePanelSubs = () => {
+    for (const s of panelSubs) s.dispose();
+    panelSubs = [];
   };
 
   const open = (): void => {
@@ -325,100 +331,113 @@ export function registerSettingsPage(): SettingsController {
       postState();
       return;
     }
-    panel = vscode.window.createWebviewPanel(
+    const created = vscode.window.createWebviewPanel(
       'openps.settings',
       vscode.l10n.t('OpenPS Settings'),
       vscode.ViewColumn.One,
       { enableScripts: true, retainContextWhenHidden: true },
     );
+    panel = created;
     const nonce = randomBytes(16).toString('hex');
-    panel.webview.html = renderHtml(nonce);
-    panel.onDidDispose(() => { panel = undefined; });
+    created.webview.html = renderHtml(nonce);
+    disposePanelSubs();
+    const disposeSub = created.onDidDispose(() => {
+      if (panel === created) panel = undefined;
+      disposePanelSubs();
+    });
 
-    panel.webview.onDidReceiveMessage(async (msg: { type: string; key?: string; value?: unknown; scope?: 'user' | 'workspace'; command?: string }) => {
-      if (msg.type === 'ready') {
-        postState();
-      } else if (msg.type === 'scope' && (msg.scope === 'user' || msg.scope === 'workspace')) {
-        scope = msg.scope;
-        postState();
-      } else if (msg.type === 'set' && msg.key) {
-        const meta = KNOWN_KEYS.get(msg.key);
-        if (!meta) return;
-        let nextVal = msg.value;
-        if (meta.type === 'number') {
-          const num = Number(nextVal);
-          if (!Number.isFinite(num)) { postState(); return; }
-          nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
-        } else if (meta.type === 'stringArray' && Array.isArray(nextVal)) {
-          let cleaned = [...new Set(nextVal.map((x) => String(x).trim()).filter(Boolean))];
-          if (msg.key === 'todo.keywords') {
-            cleaned = cleaned.filter((x) => /^\w+$/.test(x));
+    const msgSub = created.webview.onDidReceiveMessage(async (rawMsg: unknown) => {
+      try {
+        if (!rawMsg || typeof rawMsg !== 'object') return;
+        const msg = rawMsg as { type?: unknown; key?: unknown; value?: unknown; scope?: unknown; command?: unknown };
+        if (typeof msg.type !== 'string') return;
+        if (msg.type === 'ready') {
+          postState();
+        } else if (msg.type === 'scope' && (msg.scope === 'user' || msg.scope === 'workspace')) {
+          scope = msg.scope;
+          postState();
+        } else if (msg.type === 'set' && typeof msg.key === 'string') {
+          const meta = KNOWN_KEYS.get(msg.key);
+          if (!meta) return;
+          let nextVal = msg.value;
+          if (meta.type === 'number') {
+            const num = Number(nextVal);
+            if (!Number.isFinite(num)) { postState(); return; }
+            nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
+          } else if (meta.type === 'stringArray' && Array.isArray(nextVal)) {
+            let cleaned = [...new Set(nextVal.map((x) => String(x).trim()).filter(Boolean))];
+            if (msg.key === 'todo.keywords') {
+              cleaned = cleaned.filter((x) => /^\w+$/.test(x));
+            }
+            nextVal = cleaned;
+          } else if (msg.key === 'powershell.targetVersion') {
+            const trimmed = String(nextVal ?? '').trim();
+            if (!/^(\d+\.\d+)?$/.test(trimmed)) {
+              void vscode.window.showWarningMessage(vscode.l10n.t('Target version must be empty or major.minor (for example 7.4 or 5.1).'));
+              postState();
+              return;
+            }
+            nextVal = trimmed;
+          } else if (meta.type === 'severityMap' && nextVal && typeof nextVal === 'object') {
+            if (Object.keys(nextVal as Record<string, unknown>).length === 0) {
+              nextVal = undefined;
+            }
           }
-          nextVal = cleaned;
-        } else if (msg.key === 'powershell.targetVersion') {
-          const trimmed = String(nextVal ?? '').trim();
-          if (!/^(\d+\.\d+)?$/.test(trimmed)) {
-            void vscode.window.showWarningMessage(vscode.l10n.t('Target version must be empty or major.minor (for example 7.4 or 5.1).'));
+          const folder = activeFolder();
+          const wantWorkspace = scope === 'workspace' && Boolean(vscode.workspace.workspaceFolders?.length);
+          if (wantWorkspace && !vscode.workspace.isTrusted && RESTRICTED_KEYS.has(msg.key)) {
+            void vscode.window.showWarningMessage(
+              vscode.l10n.t('openps.{0} cannot be set at workspace scope in an untrusted workspace. Switch to User scope instead.', msg.key),
+            );
             postState();
             return;
           }
-          nextVal = trimmed;
-        } else if (meta.type === 'severityMap' && nextVal && typeof nextVal === 'object') {
-          if (Object.keys(nextVal as Record<string, unknown>).length === 0) {
-            nextVal = undefined;
+          const cfg = vscode.workspace.getConfiguration('openps', wantWorkspace ? folder?.uri : undefined);
+          const inspected = cfg.inspect(msg.key);
+          const target = wantWorkspace
+            ? (inspected?.workspaceFolderValue !== undefined && folder
+              ? vscode.ConfigurationTarget.WorkspaceFolder
+              : vscode.ConfigurationTarget.Workspace)
+            : vscode.ConfigurationTarget.Global;
+          try {
+            await cfg.update(msg.key, nextVal, target);
+          } catch (err) {
+            void vscode.window.showWarningMessage(vscode.l10n.t('Could not update openps.{0}: {1}', msg.key, String(err)));
           }
-        }
-        const folder = activeFolder();
-        const wantWorkspace = scope === 'workspace' && Boolean(vscode.workspace.workspaceFolders?.length);
-        if (wantWorkspace && !vscode.workspace.isTrusted && RESTRICTED_KEYS.has(msg.key)) {
-          void vscode.window.showWarningMessage(
-            vscode.l10n.t('openps.{0} cannot be set at workspace scope in an untrusted workspace. Switch to User scope instead.', msg.key),
-          );
           postState();
-          return;
-        }
-        const cfg = vscode.workspace.getConfiguration('openps', wantWorkspace ? folder?.uri : undefined);
-        const inspected = cfg.inspect(msg.key);
-        const target = wantWorkspace
-          ? (inspected?.workspaceFolderValue !== undefined && folder
-            ? vscode.ConfigurationTarget.WorkspaceFolder
-            : vscode.ConfigurationTarget.Workspace)
-          : vscode.ConfigurationTarget.Global;
-        try {
-          await cfg.update(msg.key, nextVal, target);
-        } catch (err) {
-          void vscode.window.showWarningMessage(vscode.l10n.t('Could not update openps.{0}: {1}', msg.key, String(err)));
-        }
-        postState();
-      } else if (msg.type === 'reset' && msg.key) {
-        if (!KNOWN_KEYS.has(msg.key)) return;
-        const folder = activeFolder();
-        const cfg = vscode.workspace.getConfiguration('openps', scope === 'workspace' ? folder?.uri : undefined);
-        const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
-          ? vscode.ConfigurationTarget.Workspace
-          : vscode.ConfigurationTarget.Global;
-        try {
-          await cfg.update(msg.key, undefined, target);
-          if (scope === 'workspace' && folder && cfg.inspect(msg.key)?.workspaceFolderValue !== undefined) {
-            await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+        } else if (msg.type === 'reset' && typeof msg.key === 'string') {
+          if (!KNOWN_KEYS.has(msg.key)) return;
+          const folder = activeFolder();
+          const cfg = vscode.workspace.getConfiguration('openps', scope === 'workspace' ? folder?.uri : undefined);
+          const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+          try {
+            await cfg.update(msg.key, undefined, target);
+            if (scope === 'workspace' && folder && cfg.inspect(msg.key)?.workspaceFolderValue !== undefined) {
+              await cfg.update(msg.key, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+            }
+          } catch (err) {
+            void vscode.window.showWarningMessage(vscode.l10n.t('Could not reset openps.{0}: {1}', msg.key, String(err)));
           }
-        } catch (err) {
-          void vscode.window.showWarningMessage(vscode.l10n.t('Could not reset openps.{0}: {1}', msg.key, String(err)));
+          postState();
+        } else if (msg.type === 'copy' && typeof msg.key === 'string') {
+          if (!KNOWN_KEYS.has(msg.key)) return;
+          await vscode.env.clipboard.writeText(`openps.${msg.key}`);
+          void vscode.window.setStatusBarMessage(vscode.l10n.t('Copied openps.{0}', msg.key), 2000);
+        } else if (msg.type === 'picker' && typeof msg.command === 'string' && ALLOWED_PICKER_COMMANDS.has(msg.command)) {
+          await vscode.commands.executeCommand(msg.command, scope);
+          postState();
+        } else if (msg.type === 'openJson') {
+          await vscode.commands.executeCommand(
+            scope === 'workspace' ? 'workbench.action.openWorkspaceSettingsFile' : 'workbench.action.openSettingsJson',
+          );
         }
-        postState();
-      } else if (msg.type === 'copy' && msg.key) {
-        if (!KNOWN_KEYS.has(msg.key)) return;
-        await vscode.env.clipboard.writeText(`openps.${msg.key}`);
-        void vscode.window.setStatusBarMessage(vscode.l10n.t('Copied openps.{0}', msg.key), 2000);
-      } else if (msg.type === 'picker' && msg.command && ALLOWED_PICKER_COMMANDS.has(msg.command)) {
-        await vscode.commands.executeCommand(msg.command, scope);
-        postState();
-      } else if (msg.type === 'openJson') {
-        await vscode.commands.executeCommand(
-          scope === 'workspace' ? 'workbench.action.openWorkspaceSettingsFile' : 'workbench.action.openSettingsJson',
-        );
+      } catch {
+        // Ignore transient webview or shutdown errors
       }
     });
+    panelSubs = [disposeSub, msgSub];
   };
 
   const cmd = vscode.commands.registerCommand('openps.openSettings', open);
@@ -433,7 +452,16 @@ export function registerSettingsPage(): SettingsController {
   });
 
   return {
-    disposables: [cmd, onCfg, onFolders, new vscode.Disposable(() => panel?.dispose())],
+    disposables: [
+      cmd,
+      onCfg,
+      onFolders,
+      new vscode.Disposable(() => {
+        disposePanelSubs();
+        panel?.dispose();
+        panel = undefined;
+      }),
+    ],
     isOpen: () => panel !== undefined,
   };
 }

@@ -4,10 +4,10 @@
  * Activity Bar Launchpad view, and script/module scaffolding commands.
  * Never executes external PowerShell scripts: version probing uses only `pwsh --version`.
  */
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { stat, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { rm, stat, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import { pathAt, walk, type AstNode, type FunctionDecl, type ParameterNode } from './core/ast';
@@ -115,16 +115,90 @@ export function psFileOf(
   return uri?.scheme === 'file' ? uri : undefined;
 }
 
+const activeProbeProcs = new Set<ChildProcess>();
+
+/** Terminates a spawned process and its descendant process tree across platforms. */
+export function killProcessTree(proc: ChildProcess): void {
+  const pid = proc.pid;
+  if (process.platform === 'win32') {
+    if (typeof pid === 'number' && pid > 0) {
+      try {
+        const killer = execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, timeout: 3000 }, () => {});
+        killer.unref();
+      } catch { /* ignore */ }
+    }
+    try { proc.kill(); } catch { /* ignore */ }
+    return;
+  }
+  if (typeof pid === 'number' && pid > 0) {
+    try { process.kill(-pid, 'SIGTERM'); } catch { /* ignore */ }
+    const escalate = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    }, 500);
+    escalate.unref();
+  }
+  try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+}
+
+/**
+ * Guards against inherited stdio pipes from surviving grandchildren holding `'close'`
+ * open indefinitely after the direct child emits `'exit'`. Returns a cleanup function
+ * to cancel the grace timer when `'close'` arrives normally.
+ */
+export function attachExitGrace(
+  proc: ChildProcess,
+  onForceClose: (code: number | null) => void,
+  graceMs = 500,
+): () => void {
+  let graceTimer: NodeJS.Timeout | undefined;
+  const onExit = (code: number | null) => {
+    if (graceTimer) return;
+    graceTimer = setTimeout(() => {
+      graceTimer = undefined;
+      try { proc.stdout?.destroy(); } catch { /* ignore */ }
+      try { proc.stderr?.destroy(); } catch { /* ignore */ }
+      try { proc.stdin?.destroy(); } catch { /* ignore */ }
+      onForceClose(code);
+    }, graceMs);
+    graceTimer.unref();
+  };
+  proc.once('exit', onExit);
+  return () => {
+    proc.removeListener('exit', onExit);
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
+  };
+}
+
+/** Best-effort synchronous temp-directory removal (for synchronous `dispose()`), with async retry if locked briefly. */
+export function removeTempDirSync(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    const retry = setTimeout(() => {
+      void rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }, 250);
+    retry.unref();
+  }
+}
+
 /** Safely probes `pwsh --version` (pure CLI flag; never executes any PS script). */
 function probePwshVersion(executable: string): Promise<{ version: string; isPreview: boolean } | undefined> {
   return new Promise((resolve) => {
-    execFile(executable, ['--version'], { timeout: 3000 }, (err, stdout, stderr) => {
+    const child = execFile(executable, ['--version'], { timeout: 3000, windowsHide: true }, (err, stdout, stderr) => {
+      activeProbeProcs.delete(child);
       if (err) {
         resolve(undefined);
         return;
       }
       resolve(parsePwshVersionOutput(`${stdout}\n${stderr}`));
     });
+    activeProbeProcs.add(child);
   });
 }
 
@@ -570,7 +644,17 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     renderStatus();
   });
 
+  const MAX_REMEMBERED_ARGS = 100;
   const lastArgsByKey = new Map<string, string>();
+  const rememberArgs = (key: string, val: string): void => {
+    lastArgsByKey.delete(key);
+    lastArgsByKey.set(key, val);
+    if (lastArgsByKey.size > MAX_REMEMBERED_ARGS) {
+      const oldest = lastArgsByKey.keys().next().value;
+      if (oldest !== undefined) lastArgsByKey.delete(oldest);
+    }
+  };
+  const pendingConsoleWaits = new Set<() => void>();
 
   const warnNoRuntime = async (): Promise<void> => {
     const selectBtn = vscode.l10n.t('Select PowerShell Version');
@@ -613,8 +697,9 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   };
 
   const sendToConsole = async (commandText: string, scopeUri?: vscode.Uri, overrideRuntime?: PsRuntimeInfo): Promise<void> => {
+    if (disposed) return;
     const handle = await getOrCreateTerminal(scopeUri, overrideRuntime);
-    if (!handle) return;
+    if (!handle || disposed || handle.terminal.exitStatus !== undefined) return;
     if (!commandText.includes('\n') && handle.terminal.shellIntegration) {
       handle.terminal.shellIntegration.executeCommand(commandText);
       return;
@@ -626,23 +711,33 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
           resolveWait(true);
           return;
         }
-        const timer = setTimeout(() => {
-          sub.dispose();
-          resolveWait(false);
-        }, 1500);
-        const sub = vscode.window.onDidChangeTerminalShellIntegration((e) => {
-          if (e.terminal === handle.terminal) {
-            clearTimeout(timer);
-            sub.dispose();
-            resolveWait(true);
-          }
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          shellSub.dispose();
+          closeSub.dispose();
+          pendingConsoleWaits.delete(cancel);
+          resolveWait(ok);
+        };
+        const cancel = () => finish(false);
+        const timer = setTimeout(() => finish(false), 1500);
+        const shellSub = vscode.window.onDidChangeTerminalShellIntegration((e) => {
+          if (e.terminal === handle.terminal) finish(true);
         });
+        const closeSub = vscode.window.onDidCloseTerminal((t) => {
+          if (t === handle.terminal) finish(false);
+        });
+        pendingConsoleWaits.add(cancel);
       });
+      if (disposed || handle.terminal.exitStatus !== undefined) return;
       if (integrated && !commandText.includes('\n') && handle.terminal.shellIntegration) {
         handle.terminal.shellIntegration.executeCommand(commandText);
         return;
       }
     }
+    if (disposed || handle.terminal.exitStatus !== undefined) return;
     handle.terminal.sendText(commandText, true);
   };
 
@@ -816,7 +911,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       value: lastArgsByKey.get(key) ?? '',
     });
     if (args === undefined) return;
-    lastArgsByKey.set(key, args);
+    rememberArgs(key, args);
     await executeScript(uri, args);
   });
 
@@ -871,7 +966,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         value: lastArgsByKey.get(key) ?? '',
       });
       if (input === undefined) return;
-      lastArgsByKey.set(key, input);
+      rememberArgs(key, input);
       callArgs = input.trim();
     }
 
@@ -1270,6 +1365,12 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     new vscode.Disposable(() => {
       disposed = true;
       probeTicket++;
+      for (const cancel of [...pendingConsoleWaits]) cancel();
+      pendingConsoleWaits.clear();
+      for (const p of activeProbeProcs) killProcessTree(p);
+      activeProbeProcs.clear();
+      terminalsByExe.clear();
+      lastArgsByKey.clear();
     }),
   ];
 }
