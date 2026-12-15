@@ -347,8 +347,15 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       const isPsd1 = lowerFs.endsWith('.psd1');
       const isPsm1 = lowerFs.endsWith('.psm1');
       const isPs1 = lowerFs.endsWith('.ps1');
-      const targetStat = await stat(fsPath).catch(() => undefined);
-      const isDirTarget = Boolean(targetStat?.isDirectory());
+      let isDirTarget = false;
+      if (!isPsd1 && !isPsm1 && !isPs1) {
+        try {
+          const st = await vscode.workspace.fs.stat(uri);
+          isDirTarget = (st.type & vscode.FileType.Directory) !== 0;
+        } catch {
+          isDirTarget = false;
+        }
+      }
 
       let dir: string;
       let targetFsPath: string;
