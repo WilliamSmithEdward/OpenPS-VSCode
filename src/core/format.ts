@@ -337,7 +337,10 @@ function alignHashtableLines(lines: string[], protectedLines: Set<number>, hasht
       i++;
     }
     if (group.length >= 2) {
-      const maxKey = Math.max(...group.map((g) => g.key.length));
+      let maxKey = 0;
+      for (const g of group) {
+        if (g.key.length > maxKey) maxKey = g.key.length;
+      }
       for (const g of group) {
         out[g.idx] = `${g.indent}${g.key.padEnd(maxKey)} = ${g.rhs}`;
       }
@@ -533,9 +536,15 @@ function formatLinesIndentOnly(
   }
 
   const finalLines = alignProperties ? alignHashtableLines(out, outProtected, outHashtableLines) : out;
-  const result = preserveLineCount
-    ? finalLines.join(eol)
-    : finalLines.join(eol).replace(/(?:\r?\n)+$/, '') + (originalText.endsWith('\n') ? eol : '');
+  let result: string;
+  if (preserveLineCount) {
+    result = finalLines.join(eol);
+  } else {
+    const joined = finalLines.join(eol);
+    let end = joined.length;
+    while (end > 0 && (joined.charCodeAt(end - 1) === 10 || joined.charCodeAt(end - 1) === 13)) end--;
+    result = (end === joined.length ? joined : joined.slice(0, end)) + (originalText.endsWith('\n') ? eol : '');
+  }
   if (result === originalText) return undefined;
 
   // Final safety proof: formatted output MUST lex identically AND parse cleanly with 0 errors

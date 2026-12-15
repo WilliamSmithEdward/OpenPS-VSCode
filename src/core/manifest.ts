@@ -2,7 +2,7 @@
  * Zero-dependency PowerShell Module Manifest (.psd1) and #Requires parser.
  * Parses `.psd1` data files purely statically without executing PowerShell.
  */
-import type { Comment, Expr, HashtableExpr, ScriptDoc } from './ast';
+import { detachString, type Comment, type Expr, type HashtableExpr, type ScriptDoc } from './ast';
 
 export interface RequiredModuleRef {
   name: string;
@@ -125,9 +125,9 @@ function stringVal(expr: Expr | undefined): string | undefined {
   const cur = unwrapExpr(expr);
   if (!cur) return undefined;
   if (cur.kind === 'LiteralExpr' && cur.litKind === 'string' && typeof cur.value === 'string') {
-    return cur.value;
+    return detachString(cur.value);
   }
-  if (cur.kind === 'IdentExpr') return cur.name;
+  if (cur.kind === 'IdentExpr') return detachString(cur.name);
   return undefined;
 }
 
@@ -135,18 +135,23 @@ function versionVal(expr: Expr | undefined): string | undefined {
   const cur = unwrapExpr(expr);
   if (!cur) return undefined;
   if (cur.kind === 'LiteralExpr' && cur.litKind === 'number') {
-    return cur.raw;
+    return detachString(cur.raw);
   }
   return stringVal(cur);
 }
 
-function flattenArrayExprs(expr: Expr | undefined, out: Expr[] = []): Expr[] {
-  const cur = unwrapExpr(expr);
-  if (!cur) return out;
-  if (cur.kind === 'ArrayExpr') {
-    for (const el of cur.elements) flattenArrayExprs(el, out);
-  } else {
-    out.push(cur);
+function flattenArrayExprs(expr: Expr | undefined): Expr[] {
+  const out: Expr[] = [];
+  if (!expr) return out;
+  const stack: Expr[] = [expr];
+  while (stack.length > 0) {
+    const cur = unwrapExpr(stack.pop());
+    if (!cur) continue;
+    if (cur.kind === 'ArrayExpr') {
+      for (let i = cur.elements.length - 1; i >= 0; i--) stack.push(cur.elements[i]);
+    } else {
+      out.push(cur);
+    }
   }
   return out;
 }
@@ -329,7 +334,7 @@ export function parseRequires(comments: readonly Comment[]): RequiresInfo {
     if (c.kind !== 'requires') continue;
     const text = c.text;
     const ver = /-Version[\s:]+['"]?(\d+(?:\.\d+)?)['"]?/i.exec(text);
-    if (ver) info.version = ver[1];
+    if (ver) info.version = detachString(ver[1]);
     const ed = /-PSEdition[\s:]+['"]?(Core|Desktop)['"]?\b/i.exec(text);
     if (ed) info.psEdition = ed[1].toLowerCase() === 'core' ? 'Core' : 'Desktop';
     if (/-RunAsAdministrator\b/i.test(text)) info.runAsAdministrator = true;
@@ -366,13 +371,13 @@ export function parseRequires(comments: readonly Comment[]): RequiresInfo {
       // Extract ModuleName = '...' or unquoted ModuleName = Foo inside @{...}
       for (const hm of rest.matchAll(/ModuleName\s*=\s*(?:['"]([^'"]+)['"]|([^\s;},]+))/gi)) {
         const name = (hm[1] ?? hm[2] ?? '').trim();
-        if (name) info.modules.push(name);
+        if (name) info.modules.push(detachString(name));
       }
       const withoutHashes = rest.replace(/@\{[^}]*\}/g, '');
       for (const part of withoutHashes.split(',')) {
         const clean = part.trim().replace(/^@?\(|\)$/g, '').trim().replace(/^['"]|['"]$/g, '');
         if (clean && !clean.startsWith('-') && !clean.startsWith('@')) {
-          info.modules.push(clean);
+          info.modules.push(detachString(clean));
         }
       }
     }

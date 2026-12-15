@@ -4,7 +4,7 @@
  * semantic tokens, inlay hints, hierarchies, CodeLens (including Pester Run/Debug),
  * and debounced TODO decorations.
  */
-import { stat } from 'node:fs/promises';
+import { stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { codeActions, expandAllAliases, organizeUsings } from './core/actions';
@@ -217,6 +217,7 @@ export function registerTodos(workspace: Workspace): TodoController {
       new vscode.Disposable(() => {
         for (const t of timers.values()) clearTimeout(t);
         timers.clear();
+        shown.clear();
       }),
     ],
   };
@@ -244,12 +245,14 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   let wsSweepTimer: NodeJS.Timeout | undefined;
   let declRefreshTimer: NodeJS.Timeout | undefined;
   let codeLensTimer: NodeJS.Timeout | undefined;
+  let disposed = false;
 
   const fireCodeLensDebounced = () => {
+    if (disposed) return;
     if (codeLensTimer) clearTimeout(codeLensTimer);
     codeLensTimer = setTimeout(() => {
       codeLensTimer = undefined;
-      codeLensEmitter.fire();
+      if (!disposed) codeLensEmitter.fire();
     }, 150);
   };
 
@@ -318,7 +321,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const publishDocDiagnostics = (document: vscode.TextDocument) => {
-    if (document.languageId !== 'powershell') return;
+    if (disposed || document.languageId !== 'powershell') return;
     if (!isIndexableUri(document.uri) || isDiagExcludedOrDisabled(document.uri)) {
       diagCollection.delete(document.uri);
       problemCache.delete(document.uri.toString());
@@ -335,12 +338,13 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const scheduleDocDiagnostics = (document: vscode.TextDocument) => {
+    if (disposed || document.languageId !== 'powershell' || !isIndexableUri(document.uri)) return;
     const key = document.uri.toString();
     const prev = diagTimers.get(key);
     if (prev) clearTimeout(prev);
     diagTimers.set(key, setTimeout(() => {
       diagTimers.delete(key);
-      publishDocDiagnostics(document);
+      if (!disposed) publishDocDiagnostics(document);
     }, DIAG_DEBOUNCE_MS));
   };
 
@@ -374,60 +378,68 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const scheduleWorkspaceSweep = () => {
     if (wsSweepTimer) clearTimeout(wsSweepTimer);
+    wsSweepTimer = undefined;
     wsSweepTicket++;
-    if (workspace.indexing) return;
+    if (disposed || workspace.indexing) return;
     if (!hasAnyWorkspaceScope()) {
       pruneNonOpenDiagnostics();
       return;
     }
     const myTicket = wsSweepTicket;
     wsSweepTimer = setTimeout(async () => {
-      const openUris = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
-      // Prune deleted/excluded files left in diagCollection
-      const stale: vscode.Uri[] = [];
-      diagCollection.forEach((u) => {
-        const s = u.toString();
-        if (!openUris.has(s) && !workspace.index.files.has(s)) stale.push(u);
-      });
-      for (const u of stale) {
-        diagCollection.delete(u);
-        problemCache.delete(u.toString());
-      }
+      wsSweepTimer = undefined;
+      try {
+        if (disposed || myTicket !== wsSweepTicket || workspace.indexing) return;
+        const openUris = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
+        // Prune deleted/excluded files left in diagCollection
+        const stale: vscode.Uri[] = [];
+        diagCollection.forEach((u) => {
+          const s = u.toString();
+          if (!openUris.has(s) && !workspace.index.files.has(s)) stale.push(u);
+        });
+        for (const u of stale) {
+          diagCollection.delete(u);
+          problemCache.delete(u.toString());
+        }
 
-      const uris = [...workspace.index.files.keys()].filter((u) => !workspace.isStub(u) && !openUris.has(u));
-      let sliceStart = Date.now();
-      for (const uriStr of uris) {
-        if (myTicket !== wsSweepTicket || workspace.indexing) return;
-        const uri = vscode.Uri.parse(uriStr);
-        const fCfg = vscode.workspace.getConfiguration('openps', uri);
-        if (!fCfg.get<boolean>('diagnostics.enable', true) || fCfg.get<string>('diagnostics.scope', 'open') !== 'workspace') {
-          diagCollection.delete(uri);
-          problemCache.delete(uriStr);
-          continue;
+        const uris = [...workspace.index.files.keys()].filter((u) => !workspace.isStub(u) && !openUris.has(u));
+        let sliceStart = Date.now();
+        for (const uriStr of uris) {
+          if (disposed || myTicket !== wsSweepTicket || workspace.indexing) return;
+          const uri = vscode.Uri.parse(uriStr);
+          const fCfg = vscode.workspace.getConfiguration('openps', uri);
+          if (!fCfg.get<boolean>('diagnostics.enable', true) || fCfg.get<string>('diagnostics.scope', 'open') !== 'workspace') {
+            diagCollection.delete(uri);
+            problemCache.delete(uriStr);
+            continue;
+          }
+          const open = await workspace.getDocByUri(uriStr);
+          if (disposed || !open || myTicket !== wsSweepTicket) return;
+          // Skip if the user opened this file while we were reading it from disk
+          if (vscode.workspace.textDocuments.some((d) => d.uri.toString() === uriStr)) continue;
+          const problems = computeProblems(open, uri);
+          problemCache.set(uriStr, { docVersion: -1, indexVersion: workspace.index.version, problems });
+          diagCollection.set(uri, problems.map((p) => toVsDiagnostic(workspace, open, p)));
+          if (Date.now() - sliceStart >= SLICE_MS) {
+            await new Promise<void>((r) => setTimeout(r, 0));
+            sliceStart = Date.now();
+          }
         }
-        const open = await workspace.getDocByUri(uriStr);
-        if (!open || myTicket !== wsSweepTicket) return;
-        // Skip if the user opened this file while we were reading it from disk
-        if (vscode.workspace.textDocuments.some((d) => d.uri.toString() === uriStr)) continue;
-        const problems = computeProblems(open, uri);
-        problemCache.set(uriStr, { docVersion: -1, indexVersion: workspace.index.version, problems });
-        diagCollection.set(uri, problems.map((p) => toVsDiagnostic(workspace, open, p)));
-        if (Date.now() - sliceStart >= SLICE_MS) {
-          await new Promise<void>((r) => setTimeout(r, 0));
-          sliceStart = Date.now();
-        }
+      } catch {
+        // Ignore transient workspace shutdown errors during background sweep
       }
     }, WORKSPACE_SWEEP_DELAY_MS);
   };
 
   const refreshOpenDiagnostics = () => {
+    if (disposed) return;
     for (const d of vscode.workspace.textDocuments) {
       if (d.languageId === 'powershell') publishDocDiagnostics(d);
     }
     scheduleWorkspaceSweep();
   };
 
-  void workspace.ready.then(() => refreshOpenDiagnostics());
+  void workspace.ready.then(() => refreshOpenDiagnostics()).catch(() => undefined);
 
   // 1. Hover
   const hoverProvider = vscode.languages.registerHoverProvider(PS_SELECTOR, {
@@ -1170,7 +1182,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const problems = (entry && entry.docVersion === document.version && entry.indexVersion === workspace.index.version)
           ? entry.problems
           : computeProblems(open, document.uri);
-        if (!entry || entry.docVersion !== document.version || entry.indexVersion !== workspace.index.version) {
+        if (isIndexableUri(document.uri) && (!entry || entry.docVersion !== document.version || entry.indexVersion !== workspace.index.version)) {
           problemCache.set(key, { docVersion: document.version, indexVersion: workspace.index.version, problems });
         }
         const span = { start: workspace.offsetOf(open, range.start), end: workspace.offsetOf(open, range.end) };
@@ -1375,8 +1387,12 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     }
     if (chosen.span) {
       const r = workspace.rangeOf(open, chosen.span);
-      ed.selection = new vscode.Selection(r.start, r.start);
-      ed.revealRange(r, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+      if (!ed.document.isClosed && vscode.window.visibleTextEditors.includes(ed)) {
+        ed.selection = new vscode.Selection(r.start, r.start);
+        ed.revealRange(r, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+      } else {
+        await vscode.window.showTextDocument(ed.document.uri, { selection: r });
+      }
     }
   });
 
@@ -1421,8 +1437,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const formatFilesCmd = vscode.commands.registerCommand('openps.formatFiles', async () => {
     const uris = [...workspace.index.files.keys()].filter((u) => !workspace.isStub(u));
-    const edit = new vscode.WorkspaceEdit();
-    let count = 0;
+    const openByUri = new Map<string, vscode.TextDocument>();
+    for (const td of vscode.workspace.textDocuments) openByUri.set(td.uri.toString(), td);
+    const openEdits: Array<{ uri: vscode.Uri; range: vscode.Range; text: string }> = [];
+    const diskWrites: Array<{ path: string; text: string }> = [];
     const cancelled = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -1451,8 +1469,11 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           const alignProperties = cfg.get<boolean>('format.alignProperties', false);
           const formatted = formatPowerShell(open.doc.text, { tabSize, insertSpaces, braces, alignProperties });
           if (formatted) {
-            edit.replace(uri, workspace.rangeOf(open, { start: 0, end: open.doc.text.length }), formatted);
-            count++;
+            if (openByUri.has(uriStr) || uri.scheme !== 'file') {
+              openEdits.push({ uri, range: workspace.rangeOf(open, { start: 0, end: open.doc.text.length }), text: formatted });
+            } else {
+              diskWrites.push({ path: uri.fsPath, text: formatted });
+            }
           }
           if ((i + 1) % 10 === 0) {
             progress.report({ increment: (10 / total) * 100 });
@@ -1462,12 +1483,32 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       },
     );
     if (cancelled) return;
-    if (count === 0) {
+    const totalCount = openEdits.length + diskWrites.length;
+    if (totalCount === 0) {
       void vscode.window.showInformationMessage(vscode.l10n.t('All workspace PowerShell files are already formatted.'));
       return;
     }
-    await vscode.workspace.applyEdit(edit);
-    void vscode.window.showInformationMessage(vscode.l10n.t('Formatted {0} PowerShell files.', count));
+    // Apply open-editor changes via WorkspaceEdit (preserving undo), and write closed files directly to disk in bounded batches
+    let applied = 0;
+    for (let i = 0; i < openEdits.length; i += 32) {
+      const we = new vscode.WorkspaceEdit();
+      const chunk = openEdits.slice(i, i + 32);
+      for (const e of chunk) we.replace(e.uri, e.range, e.text);
+      if (await vscode.workspace.applyEdit(we)) applied += chunk.length;
+    }
+    for (let i = 0; i < diskWrites.length; i += 16) {
+      const chunk = diskWrites.slice(i, i + 16);
+      const results = await Promise.all(chunk.map(async (w) => {
+        try {
+          await writeFile(w.path, w.text, 'utf8');
+          return true;
+        } catch {
+          return false;
+        }
+      }));
+      for (const ok of results) if (ok) applied++;
+    }
+    void vscode.window.showInformationMessage(vscode.l10n.t('Formatted {0} PowerShell files.', applied));
   });
 
   return [
@@ -1506,7 +1547,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     formatFilesCmd,
     vscode.workspace.onDidOpenTextDocument((d) => publishDocDiagnostics(d)),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.contentChanges.length > 0) scheduleDocDiagnostics(e.document);
+      if (e.contentChanges.length > 0 && e.document.languageId === 'powershell' && isIndexableUri(e.document.uri)) {
+        scheduleDocDiagnostics(e.document);
+      }
     }),
     vscode.workspace.onDidCloseTextDocument((d) => {
       const key = d.uri.toString();
@@ -1516,7 +1559,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         diagTimers.delete(key);
       }
       const scope = vscode.workspace.getConfiguration('openps', d.uri).get<string>('diagnostics.scope', 'open');
-      if (scope !== 'workspace') {
+      if (!isIndexableUri(d.uri) || scope !== 'workspace') {
         diagCollection.delete(d.uri);
         problemCache.delete(key);
       }
@@ -1536,15 +1579,20 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     }),
     workspace.onDidChangeRuntimeVersion(() => refreshOpenDiagnostics()),
     workspace.onDidChangeDeclarations(() => {
+      if (disposed) return;
       if (declRefreshTimer) clearTimeout(declRefreshTimer);
       declRefreshTimer = setTimeout(() => {
         declRefreshTimer = undefined;
+        if (disposed) return;
         fireCodeLensDebounced();
         refreshOpenDiagnostics();
       }, 250);
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('openps.diagnostics') || e.affectsConfiguration('openps.powershell')) {
+      if (e.affectsConfiguration('openps.diagnostics')) {
+        diagExcludeCache.clear();
+        refreshOpenDiagnostics();
+      } else if (e.affectsConfiguration('openps.powershell')) {
         refreshOpenDiagnostics();
       }
       if (e.affectsConfiguration('openps.codeLens')) {
@@ -1552,11 +1600,15 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       }
     }),
     new vscode.Disposable(() => {
+      disposed = true;
       wsSweepTicket++;
       for (const t of diagTimers.values()) clearTimeout(t);
-      if (wsSweepTimer) clearTimeout(wsSweepTimer);
-      if (declRefreshTimer) clearTimeout(declRefreshTimer);
-      if (codeLensTimer) clearTimeout(codeLensTimer);
+      diagTimers.clear();
+      problemCache.clear();
+      diagExcludeCache.clear();
+      if (wsSweepTimer) { clearTimeout(wsSweepTimer); wsSweepTimer = undefined; }
+      if (declRefreshTimer) { clearTimeout(declRefreshTimer); declRefreshTimer = undefined; }
+      if (codeLensTimer) { clearTimeout(codeLensTimer); codeLensTimer = undefined; }
     }),
   ];
 }

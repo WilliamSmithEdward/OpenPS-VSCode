@@ -12,8 +12,10 @@ import * as vscode from 'vscode';
 import { parse } from './core/parser';
 import { escapePsSingle } from './core/runtime';
 import { parseScriptAnalyzerJson, rewriteEdits, type ExternalCorrection } from './core/tools';
-import { activeFolder, psFileOf, resolvePowerShellExecutable } from './launchpad';
+import { activeFolder, attachExitGrace, killProcessTree, psFileOf, resolvePowerShellExecutable } from './launchpad';
 import { isUnderDir } from './workspace';
+
+const MAX_PSSA_STDOUT_BYTES = 16 * 1024 * 1024;
 
 // Uses raw standard streams directly instead of `[Console]::InputEncoding`/`[Console]::In`
 // so UTF-8 works reliably in consoleless GUI host processes on Windows PowerShell 5.1 and 7+.
@@ -56,6 +58,7 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   const running = new Set<string>();
   const pendingReruns = new Map<string, { folder?: vscode.WorkspaceFolder; interactive: boolean }>();
   const activeProcs = new Set<ChildProcess>();
+  let disposed = false;
 
   const clearUnderPath = (targetPath: string) => {
     const normTarget = resolve(targetPath);
@@ -81,12 +84,13 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   };
 
   const runScriptAnalyzer = async (targetPath: string, folder?: vscode.WorkspaceFolder, interactive = false): Promise<void> => {
-    if (!vscode.workspace.isTrusted) return;
+    if (disposed || !vscode.workspace.isTrusted) return;
     if (running.has(targetPath)) {
       pendingReruns.set(targetPath, { folder, interactive: interactive || Boolean(pendingReruns.get(targetPath)?.interactive) });
       return;
     }
     const rt = await resolvePowerShellExecutable(folder?.uri);
+    if (disposed) return;
     if (!rt) {
       if (interactive) {
         void vscode.window.showErrorMessage(vscode.l10n.t('No PowerShell runtime found. Configure openps.powershell.executable.'));
@@ -117,33 +121,58 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       const psCmd = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; $__res = @(${invokeStmt}); $__json = if ($__res.Count -eq 0) { '[]' } else { ($__res | ConvertTo-Json -Depth 5 -Compress) }; ${writeJson} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
       const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
 
-      const result = await new Promise<{ stdout: string; code: number | null; timedOut: boolean }>((resolveOut) => {
+      const result = await new Promise<{ stdout: string; code: number | null; timedOut: boolean; overflowed: boolean }>((resolveOut) => {
+        if (disposed) {
+          resolveOut({ stdout: '', code: -1, timedOut: false, overflowed: false });
+          return;
+        }
         const decoder = new StringDecoder('utf8');
         let out = '';
+        let outBytes = 0;
         let timedOut = false;
+        let overflowed = false;
+        let settled = false;
         const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
           cwd: folder?.uri.fsPath ?? (isFileTarget ? dirname(targetPath) : targetPath),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
           windowsHide: true,
         });
         activeProcs.add(proc);
         const timer = setTimeout(() => {
           timedOut = true;
-          try { proc.kill(); } catch { /* ignore */ }
+          killProcessTree(proc);
         }, 30_000);
-        proc.stdout?.on('data', (d: Buffer) => { out += decoder.write(d); });
+        let clearGrace: (() => void) | undefined;
+        const finish = (code: number | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearGrace?.();
+          activeProcs.delete(proc);
+          proc.stdout?.removeAllListeners('data');
+          if (!overflowed) out += decoder.end();
+          resolveOut({ stdout: overflowed ? '' : out, code, timedOut, overflowed });
+        };
+        clearGrace = attachExitGrace(proc, (code) => finish(code));
+        proc.stdout?.on('data', (d: Buffer) => {
+          outBytes += d.length;
+          if (outBytes > MAX_PSSA_STDOUT_BYTES) {
+            if (!overflowed) {
+              overflowed = true;
+              out = '';
+              killProcessTree(proc);
+            }
+            return;
+          }
+          out += decoder.write(d);
+        });
         proc.stderr?.resume();
-        proc.on('close', (code) => {
-          clearTimeout(timer);
-          activeProcs.delete(proc);
-          out += decoder.end();
-          resolveOut({ stdout: out, code, timedOut });
-        });
-        proc.on('error', () => {
-          clearTimeout(timer);
-          activeProcs.delete(proc);
-          resolveOut({ stdout: '', code: -1, timedOut: false });
-        });
+        proc.on('close', (code) => finish(code));
+        proc.on('error', () => finish(-1));
       });
+
+      if (disposed) return;
 
       if (result.code === 42) {
         if (interactive) {
@@ -154,8 +183,8 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         return;
       }
 
-      // Never wipe existing diagnostics when the external process crashed or timed out
-      if (result.timedOut || result.code !== 0) {
+      // Never wipe existing diagnostics when the external process crashed, overflowed, or timed out
+      if (result.timedOut || result.overflowed || result.code !== 0) {
         if (interactive) {
           void vscode.window.showWarningMessage(vscode.l10n.t('PSScriptAnalyzer did not complete cleanly.'));
         }
@@ -218,7 +247,7 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       log.warn(`PSScriptAnalyzer failed: ${String(err)}`);
     } finally {
       running.delete(targetPath);
-      const next = pendingReruns.get(targetPath);
+      const next = disposed ? undefined : pendingReruns.get(targetPath);
       if (next) {
         pendingReruns.delete(targetPath);
         void runScriptAnalyzer(targetPath, next.folder, next.interactive);
@@ -230,11 +259,12 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     document: vscode.TextDocument,
     token?: vscode.CancellationToken,
   ): Promise<vscode.TextEdit[] | undefined> => {
-    if (!vscode.workspace.isTrusted || token?.isCancellationRequested) return undefined;
+    if (disposed || !vscode.workspace.isTrusted || token?.isCancellationRequested) return undefined;
     const rt = await resolvePowerShellExecutable(document.uri);
-    if (!rt || token?.isCancellationRequested) return undefined;
+    if (disposed || !rt || token?.isCancellationRequested) return undefined;
 
     const original = document.getText();
+    const maxFormatBytes = Math.max(Buffer.byteLength(original, 'utf8') * 4, 8 * 1024 * 1024);
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
     const startDir = document.uri.scheme === 'file' ? dirname(document.uri.fsPath) : folder?.uri.fsPath;
     const settingsFile = findPssaSettingsFile(startDir, folder);
@@ -243,37 +273,62 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
 
     const formatted = await new Promise<string | undefined>((resolveOut) => {
+      if (disposed || token?.isCancellationRequested) {
+        resolveOut(undefined);
+        return;
+      }
       const decoder = new StringDecoder('utf8');
       let out = '';
+      let outBytes = 0;
+      let overflowed = false;
+      let settled = false;
       const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
         cwd: folder?.uri.fsPath ?? startDir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
         windowsHide: true,
       });
       activeProcs.add(proc);
-      const cancelSub = token?.onCancellationRequested(() => {
-        try { proc.kill(); } catch { /* ignore */ }
-      });
-      const timer = setTimeout(() => {
-        try { proc.kill(); } catch { /* ignore */ }
-      }, 15_000);
+      const cancelSub = token?.onCancellationRequested(() => killProcessTree(proc));
+      const timer = setTimeout(() => killProcessTree(proc), 15_000);
+      let clearGrace: (() => void) | undefined;
       const finish = (val: string | undefined) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        clearGrace?.();
         cancelSub?.dispose();
         activeProcs.delete(proc);
+        proc.stdout?.removeAllListeners('data');
         resolveOut(val);
       };
+      clearGrace = attachExitGrace(proc, (code) => {
+        if (!overflowed) out += decoder.end();
+        finish(!disposed && !overflowed && !token?.isCancellationRequested && code === 0 ? out : undefined);
+      });
       proc.stdin?.on('error', () => { /* guard EPIPE if child exits early */ });
-      proc.stdout?.on('data', (d: Buffer) => { out += decoder.write(d); });
+      proc.stdout?.on('data', (d: Buffer) => {
+        outBytes += d.length;
+        if (outBytes > maxFormatBytes) {
+          if (!overflowed) {
+            overflowed = true;
+            out = '';
+            killProcessTree(proc);
+          }
+          return;
+        }
+        out += decoder.write(d);
+      });
       proc.stderr?.resume();
       proc.on('close', (code) => {
-        out += decoder.end();
-        finish(!token?.isCancellationRequested && code === 0 ? out : undefined);
+        if (!overflowed) out += decoder.end();
+        finish(!disposed && !overflowed && !token?.isCancellationRequested && code === 0 ? out : undefined);
       });
       proc.on('error', () => finish(undefined));
       proc.stdin?.end(original, 'utf8');
     });
 
-    if (formatted === undefined || token?.isCancellationRequested) return undefined;
+    if (disposed || formatted === undefined || token?.isCancellationRequested) return undefined;
     if (!formatted.trim() && original.trim()) return undefined;
     if (formatted === original) return [];
     if (parse(formatted, document.uri.toString()).errors.length > 0) return undefined;
@@ -298,6 +353,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   const onDelete = vscode.workspace.onDidDeleteFiles((e) => {
     for (const u of e.files) {
       if (u.scheme === 'file') clearUnderPath(u.fsPath);
+    }
+  });
+
+  const onRename = vscode.workspace.onDidRenameFiles((e) => {
+    for (const f of e.files) {
+      if (f.oldUri.scheme === 'file') clearUnderPath(f.oldUri.fsPath);
+    }
+  });
+
+  const onFolders = vscode.workspace.onDidChangeWorkspaceFolders((e) => {
+    for (const removed of e.removed) {
+      if (removed.uri.scheme === 'file') clearUnderPath(removed.uri.fsPath);
     }
   });
 
@@ -338,15 +405,16 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   });
 
   const killActive = new vscode.Disposable(() => {
-    for (const proc of activeProcs) {
-      try { proc.kill(); } catch { /* ignore */ }
-    }
+    disposed = true;
+    pendingReruns.clear();
+    correctionsByFile.clear();
+    for (const proc of activeProcs) killProcessTree(proc);
     activeProcs.clear();
   });
 
   return {
     formatWithScriptAnalyzer,
     getCorrections,
-    disposables: [collection, onEdit, onClose, onDelete, onSave, analyseCmd, killActive],
+    disposables: [collection, onEdit, onClose, onDelete, onRename, onFolders, onSave, analyseCmd, killActive],
   };
 }

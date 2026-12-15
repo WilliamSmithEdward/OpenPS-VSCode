@@ -70,13 +70,17 @@ export function registerPaste(workspace: Workspace): PasteController {
         if (!metaItem || !plainItem) return undefined;
         const plain = await plainItem.asString();
         if (token.isCancellationRequested) return undefined;
-        let meta: { uri: string; text: string };
+        let rawMeta: unknown;
         try {
-          meta = JSON.parse(await metaItem.asString()) as { uri: string; text: string };
+          rawMeta = JSON.parse(await metaItem.asString());
         } catch {
           return undefined;
         }
         if (token.isCancellationRequested) return undefined;
+        if (!rawMeta || typeof rawMeta !== 'object') return undefined;
+        const rec = rawMeta as Record<string, unknown>;
+        if (typeof rec.uri !== 'string' || typeof rec.text !== 'string') return undefined;
+        const meta = { uri: rec.uri, text: rec.text };
         const normEol = (s: string) => s.replace(/\r\n/g, '\n');
         if (meta.uri === document.uri.toString() || normEol(meta.text) !== normEol(plain)) return undefined;
         const fromDoc = await workspace.getDocByUri(meta.uri);

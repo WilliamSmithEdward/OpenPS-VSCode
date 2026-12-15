@@ -3,7 +3,7 @@
  * workspace `.ps1`/`.psm1`/`.psd1` files, file watchers, and open editors.
  * Uses coalesced index events, mtime+size skip checks, and a 96-entry LRU disk doc cache.
  */
-import { open, readFile, stat } from 'node:fs/promises';
+import { open as fsOpen, stat } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
@@ -16,6 +16,9 @@ import type { FileInfo, Sym } from './core/symbols';
 import { mayMention, wordFilter, type WordFilter } from './core/words';
 
 const BATCH_SIZE = 64;
+const MAX_CONCURRENT_IO = 24;
+const WATCHER_COALESCE_MS = 50;
+const FOLDER_STAT_BURST_LIMIT = 64;
 const FOLDER_SETTLE_MS = 1000;
 const STUB_MAX_BYTES = 2_000_000;
 const DISK_DOC_CACHE_MAX = 96;
@@ -65,6 +68,7 @@ export class Workspace implements vscode.Disposable {
   private readonly virtualDocCache = new WeakMap<vscode.TextDocument, { version: number; doc: OpenDoc }>();
   private readonly diskDocCache = new Map<string, OpenDoc>();
   private readonly inFlightReads = new Map<string, Promise<OpenDoc | undefined>>();
+  private readonly inFlightStale = new Set<string>();
   private readonly diskStats = new Map<string, { mtimeMs: number; size: number }>();
   private readonly diskFingerprints = new Map<string, string>();
   private readonly excludeRegexCache = new Map<string, RegExp[]>();
@@ -72,8 +76,11 @@ export class Workspace implements vscode.Disposable {
   private readonly words = new Map<string, WordFilter>();
   private readonly lineStartsCache = new WeakMap<OpenDoc, number[]>();
   private readonly reads = new Map<string, number>();
-  private readonly uriGeneration = new Map<string, number>();
   private readonly indexedParentDirs = new Map<string, number>();
+  private readonly pendingWatcherUris = new Map<string, vscode.Uri>();
+  private readonly pendingFolderStats = new Set<string>();
+  private ioActive = 0;
+  private readonly ioQueue: Array<() => void> = [];
 
   /** Fires on structural index changes (scan completion, file added/removed, manifest change). */
   private readonly onDidChangeIndexEmitter = new vscode.EventEmitter<void>();
@@ -103,6 +110,8 @@ export class Workspace implements vscode.Disposable {
   readonly ready: Promise<void>;
   indexing = false;
   private folderTimer: NodeJS.Timeout | undefined;
+  private watcherTimer: NodeJS.Timeout | undefined;
+  private folderStatTimer: NodeJS.Timeout | undefined;
   private detectedRuntimeVersion: string | undefined;
   private activeScan: Promise<void> | undefined;
   private rescanPending = false;
@@ -124,17 +133,18 @@ export class Workspace implements vscode.Disposable {
       this.onDidChangeDocEmitter,
       this.onDidChangeDeclarationsEmitter,
       this.onDidChangeRuntimeVersionEmitter,
-      psWatcher.onDidCreate((u) => { void this.indexDiskFile(u, true); }),
+      psWatcher.onDidCreate((u) => { this.queueWatcherUri(u); }),
       psWatcher.onDidChange((u) => {
-        if (!this.openDocsMap.has(u.toString())) void this.indexDiskFile(u, true);
+        if (!this.openDocsMap.has(u.toString())) this.queueWatcherUri(u);
       }),
-      psWatcher.onDidDelete((u) => this.removeUri(u.toString(), true)),
+      psWatcher.onDidDelete((u) => {
+        const key = u.toString();
+        this.pendingWatcherUris.delete(key);
+        if (!this.stubs.has(key)) this.removeUri(key, true);
+      }),
       folderWatcher.onDidCreate((u) => {
         if (PS_EXT_RE.test(u.fsPath) || this.isExcluded(u.fsPath, true)) return;
-        // Only trigger folder rescan when an actual directory is created (handles dotted module dirs like Az.Accounts/)
-        void stat(u.fsPath).then((st) => {
-          if (!this.disposed && st.isDirectory()) this.scheduleFolderRescan();
-        }).catch(() => undefined);
+        this.queueFolderStat(u.fsPath);
       }),
       folderWatcher.onDidDelete((u) => {
         if (PS_EXT_RE.test(u.fsPath) || this.isExcluded(u.fsPath, true)) return;
@@ -146,30 +156,34 @@ export class Workspace implements vscode.Disposable {
         }
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
-        void this.scan();
+        void this.scan().catch(() => undefined);
       }),
       vscode.workspace.onDidOpenTextDocument((d) => {
-        if (d.languageId === 'powershell' && isIndexableUri(d.uri)) {
+        const key = d.uri.toString();
+        if (d.languageId === 'powershell' && isIndexableUri(d.uri) && !this.stubs.has(key)) {
           this.parseOpen(d);
         }
       }),
       vscode.workspace.onDidChangeTextDocument((e) => {
         if (e.contentChanges.length === 0) return;
-        if (e.document.languageId === 'powershell' && isIndexableUri(e.document.uri)) {
-          this.staleUris.add(e.document.uri.toString());
+        const key = e.document.uri.toString();
+        if (e.document.languageId === 'powershell' && isIndexableUri(e.document.uri) && !this.stubs.has(key)) {
+          this.staleUris.add(key);
         }
       }),
       vscode.workspace.onDidCloseTextDocument((d) => {
         const key = d.uri.toString();
+        if (this.stubs.has(key)) return;
         const wasTracked = this.openDocsMap.has(key) || this.index.files.has(key) || this.index.manifests.has(key);
         this.openDocsMap.delete(key);
         this.staleUris.delete(key);
         this.reads.delete(key);
         this.diskDocCache.delete(key);
         if (!wasTracked) return;
-        if (d.uri.scheme === 'file' && PS_EXT_RE.test(d.uri.fsPath) && !this.isExcluded(d.uri.fsPath)) {
+        const inWorkspace = d.uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(d.uri) !== undefined;
+        if (inWorkspace && PS_EXT_RE.test(d.uri.fsPath) && !this.isExcluded(d.uri.fsPath)) {
           this.diskStats.delete(key);
-          void this.indexDiskFile(d.uri, true);
+          this.queueWatcherUri(d.uri);
         } else {
           this.removeUri(key, true);
         }
@@ -177,7 +191,7 @@ export class Workspace implements vscode.Disposable {
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('openps.index')) {
           this.reloadExcludes();
-          void this.scan();
+          void this.scan().catch(() => undefined);
         }
       }),
     );
@@ -272,8 +286,77 @@ export class Workspace implements vscode.Disposable {
     else this.indexedParentDirs.set(dir, cur - 1);
   }
 
-  private bumpGeneration(uriStr: string): void {
-    this.uriGeneration.set(uriStr, (this.uriGeneration.get(uriStr) ?? 0) + 1);
+  private async withIoSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.ioActive >= MAX_CONCURRENT_IO) {
+      await new Promise<void>((res) => this.ioQueue.push(res));
+    }
+    this.ioActive++;
+    try {
+      return await fn();
+    } finally {
+      this.ioActive--;
+      const next = this.ioQueue.shift();
+      if (next) next();
+    }
+  }
+
+  private markInFlightStale(uriStr: string): void {
+    if (this.inFlightReads.has(uriStr)) {
+      this.inFlightStale.add(uriStr);
+    }
+  }
+
+  private queueWatcherUri(uri: vscode.Uri): void {
+    if (this.disposed) return;
+    const key = uri.toString();
+    if (this.stubs.has(key)) return;
+    this.pendingWatcherUris.set(key, uri);
+    if (this.watcherTimer) return;
+    this.watcherTimer = setTimeout(() => {
+      this.watcherTimer = undefined;
+      if (this.disposed || this.pendingWatcherUris.size === 0) return;
+      const batch = [...this.pendingWatcherUris.values()];
+      this.pendingWatcherUris.clear();
+      void Promise.all(batch.map((u) => this.indexDiskFile(u, true))).catch(() => undefined);
+    }, WATCHER_COALESCE_MS);
+  }
+
+  private queueFolderStat(fsPath: string): void {
+    if (this.disposed) return;
+    if (this.pendingFolderStats.size >= FOLDER_STAT_BURST_LIMIT) {
+      this.pendingFolderStats.clear();
+      if (this.folderStatTimer) {
+        clearTimeout(this.folderStatTimer);
+        this.folderStatTimer = undefined;
+      }
+      this.scheduleFolderRescan();
+      return;
+    }
+    this.pendingFolderStats.add(fsPath);
+    if (this.folderStatTimer) return;
+    this.folderStatTimer = setTimeout(() => {
+      this.folderStatTimer = undefined;
+      if (this.disposed || this.pendingFolderStats.size === 0) return;
+      const paths = [...this.pendingFolderStats];
+      this.pendingFolderStats.clear();
+      void (async () => {
+        for (const p of paths) {
+          if (this.disposed) return;
+          const isDir = await this.withIoSlot(async () => {
+            if (this.disposed) return false;
+            try {
+              return (await stat(p)).isDirectory();
+            } catch {
+              return false;
+            }
+          });
+          if (isDir) {
+            this.scheduleFolderRescan();
+            return;
+          }
+        }
+      })().catch(() => undefined);
+    }, WATCHER_COALESCE_MS);
   }
 
   private scheduleFolderRescan(): void {
@@ -282,9 +365,7 @@ export class Workspace implements vscode.Disposable {
     this.folderTimer = setTimeout(() => {
       this.folderTimer = undefined;
       if (this.disposed) return;
-      void this.scanWorkspaceFiles().then((changed) => {
-        if (!this.disposed && changed) this.onDidChangeIndexEmitter.fire();
-      });
+      void this.scan().catch(() => undefined);
     }, FOLDER_SETTLE_MS);
   }
 
@@ -311,11 +392,11 @@ export class Workspace implements vscode.Disposable {
   doc(document: vscode.TextDocument): OpenDoc {
     this.flush();
     const key = document.uri.toString();
-    if (!isIndexableUri(document.uri)) {
-      // Cache virtual documents (git diff, chat snapshot) by document version without polluting the index
+    if (!isIndexableUri(document.uri) || this.stubs.has(key)) {
+      // Cache virtual documents (git diff, chat snapshot) and opened bundled stubs without mutating the workspace index
       const vCached = this.virtualDocCache.get(document);
       if (vCached && vCached.version === document.version) return vCached.doc;
-      const parsed = openDoc(key, document.getText(), false);
+      const parsed = openDoc(key, document.getText(), this.stubs.has(key));
       this.virtualDocCache.set(document, { version: document.version, doc: parsed });
       return parsed;
     }
@@ -335,7 +416,7 @@ export class Workspace implements vscode.Disposable {
     const wasIndexed = this.index.files.has(key);
     this.openDocsMap.set(key, { version: document.version, doc: parsed, fingerprint: fp });
     this.diskDocCache.delete(key);
-    this.bumpGeneration(key);
+    this.markInFlightStale(key);
     this.words.set(key, wordFilter(text));
     if (!wasIndexed) this.trackParentDir(key);
     this.index.set(parsed.info);
@@ -434,29 +515,43 @@ export class Workspace implements vscode.Disposable {
     const existing = this.inFlightReads.get(uriStr);
     if (existing) return existing;
 
-    const gen = this.uriGeneration.get(uriStr) ?? 0;
-    const promise = (async (): Promise<OpenDoc | undefined> => {
+    this.inFlightStale.delete(uriStr);
+    const promise = this.withIoSlot(async (): Promise<OpenDoc | undefined> => {
+      if (this.disposed) return undefined;
       try {
         const uri = vscode.Uri.parse(uriStr);
         if (uri.scheme !== 'file') return undefined;
-        const text = decodeTextBuffer(await readFile(uri.fsPath));
+        const isStub = this.stubs.has(uriStr);
+        const maxSize = isStub ? STUB_MAX_BYTES : this.maxFileSize(uri);
+        const fh = await fsOpen(uri.fsPath, 'r');
+        let buf: Buffer;
+        try {
+          const st = await fh.stat();
+          if (this.disposed || st.size > maxSize) return undefined;
+          buf = await fh.readFile();
+          if (buf.byteLength > maxSize) return undefined;
+        } finally {
+          await fh.close();
+        }
+        const text = decodeTextBuffer(buf);
         if (this.disposed) return undefined;
         const nowOpen = this.openDocsMap.get(uriStr);
         if (nowOpen) return nowOpen.doc;
-        const parsed = openDoc(uriStr, text, this.stubs.has(uriStr));
-        if ((this.uriGeneration.get(uriStr) ?? 0) === gen) {
+        const parsed = openDoc(uriStr, text, isStub);
+        if (!this.inFlightStale.has(uriStr)) {
           this.cacheDiskDoc(uriStr, parsed);
         }
         return parsed;
       } catch {
         return undefined;
       }
-    })();
+    });
     this.inFlightReads.set(uriStr, promise);
     void promise.finally(() => {
       if (this.inFlightReads.get(uriStr) === promise) {
         this.inFlightReads.delete(uriStr);
       }
+      this.inFlightStale.delete(uriStr);
     });
     return promise;
   }
@@ -524,11 +619,15 @@ export class Workspace implements vscode.Disposable {
         await this.scanWorkspaceFiles();
         if (this.disposed) return;
         for (const td of vscode.workspace.textDocuments) {
-          if (td.languageId === 'powershell' && isIndexableUri(td.uri)) {
+          if (td.languageId === 'powershell' && isIndexableUri(td.uri) && !this.stubs.has(td.uri.toString())) {
             this.parseOpen(td);
           }
         }
-        this.log.info(`Indexed ${this.index.files.size} files (${this.index.symbolCount} symbols, ${this.index.manifests.size} manifests).`);
+        if (!this.disposed) {
+          this.log.info(`Indexed ${this.index.files.size} files (${this.index.symbolCount} symbols, ${this.index.manifests.size} manifests).`);
+        }
+      } catch (err) {
+        if (!this.disposed) this.log.warn(`Workspace scan failed: ${String(err)}`);
       } finally {
         this.indexing = false;
         if (!this.disposed) this.onDidChangeIndexEmitter.fire();
@@ -598,36 +697,41 @@ export class Workspace implements vscode.Disposable {
   private async indexDiskFile(uri: vscode.Uri, notify: boolean): Promise<boolean> {
     if (this.disposed || uri.scheme !== 'file' || this.isExcluded(uri.fsPath)) return false;
     const key = uri.toString();
-    if (this.openDocsMap.has(key)) return false;
+    if (this.stubs.has(key) || this.openDocsMap.has(key)) return false;
 
     const ticket = (this.reads.get(key) ?? 0) + 1;
     this.reads.set(key, ticket);
     try {
-      const fh = await open(uri.fsPath, 'r');
-      let st;
-      let buf: Buffer;
-      try {
-        st = await fh.stat();
-        if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return false;
-        const maxSize = this.maxFileSize(uri);
-        if (st.size > maxSize) {
-          if (this.index.files.has(key)) {
-            this.removeUri(key, notify);
-            return true;
+      const readRes = await this.withIoSlot(async () => {
+        if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return undefined;
+        const fh = await fsOpen(uri.fsPath, 'r');
+        try {
+          const st = await fh.stat();
+          if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return undefined;
+          const maxSize = this.maxFileSize(uri);
+          if (st.size > maxSize) {
+            return { tooLarge: true as const };
           }
-          return false;
+          const prevStat = this.diskStats.get(key);
+          if (prevStat && prevStat.mtimeMs === st.mtimeMs && prevStat.size === st.size && this.index.files.has(key)) {
+            return undefined;
+          }
+          const buf = await fh.readFile();
+          if (buf.byteLength > maxSize) return { tooLarge: true as const };
+          return { tooLarge: false as const, st, buf };
+        } finally {
+          await fh.close();
         }
-
-        const prevStat = this.diskStats.get(key);
-        if (prevStat && prevStat.mtimeMs === st.mtimeMs && prevStat.size === st.size && this.index.files.has(key)) {
-          return false;
+      });
+      if (!readRes) return false;
+      if (readRes.tooLarge) {
+        if (this.index.files.has(key)) {
+          this.removeUri(key, notify);
+          return true;
         }
-
-        buf = await fh.readFile();
-        if (buf.byteLength > maxSize) return false;
-      } finally {
-        await fh.close();
+        return false;
       }
+      const { st, buf } = readRes;
       const text = decodeTextBuffer(buf);
       if (this.disposed || this.reads.get(key) !== ticket || this.openDocsMap.has(key)) return false;
 
@@ -635,7 +739,7 @@ export class Workspace implements vscode.Disposable {
       const prevFp = this.diskFingerprints.get(key);
       this.diskStats.set(key, { mtimeMs: st.mtimeMs, size: st.size });
       this.diskDocCache.delete(key);
-      this.bumpGeneration(key);
+      this.markInFlightStale(key);
       const parsed = openDoc(key, text, false);
       const fp = declarationFingerprint(parsed.info);
       this.diskFingerprints.set(key, fp);
@@ -653,7 +757,7 @@ export class Workspace implements vscode.Disposable {
           manifestChanged = true;
         }
       }
-      if (notify) {
+      if (notify && !this.disposed) {
         this.onDidChangeDocEmitter.fire(key);
         this.onDidChangeIndexEmitter.fire();
         if (manifestChanged || prevFp !== fp) {
@@ -661,8 +765,13 @@ export class Workspace implements vscode.Disposable {
         }
       }
       return true;
-    } catch {
-      // File may have been deleted or locked mid-read
+    } catch (err) {
+      // Evict stale entries if the file was deleted on disk before/while reading
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if ((code === 'ENOENT' || code === 'ENOTDIR') && (this.index.files.has(key) || this.index.manifests.has(key))) {
+        this.removeUri(key, notify);
+        return true;
+      }
       return false;
     } finally {
       if (this.reads.get(key) === ticket) {
@@ -674,6 +783,12 @@ export class Workspace implements vscode.Disposable {
   private removeUri(uriStr: string, notify: boolean): void {
     const wasIndexed = this.index.files.has(uriStr);
     const hadManifest = this.index.manifests.has(uriStr);
+    const wasTracked = wasIndexed
+      || hadManifest
+      || this.openDocsMap.has(uriStr)
+      || this.diskDocCache.has(uriStr)
+      || this.diskStats.has(uriStr)
+      || this.words.has(uriStr);
     this.openDocsMap.delete(uriStr);
     this.diskDocCache.delete(uriStr);
     this.diskStats.delete(uriStr);
@@ -681,11 +796,11 @@ export class Workspace implements vscode.Disposable {
     this.reads.delete(uriStr);
     this.staleUris.delete(uriStr);
     this.words.delete(uriStr);
-    this.bumpGeneration(uriStr);
+    this.markInFlightStale(uriStr);
     if (wasIndexed) this.untrackParentDir(uriStr);
     this.index.delete(uriStr);
     this.index.deleteManifest(uriStr);
-    if (notify && !this.disposed) {
+    if (notify && !this.disposed && wasTracked) {
       this.onDidChangeDocEmitter.fire(uriStr);
       this.onDidChangeIndexEmitter.fire();
       if (wasIndexed || hadManifest) this.onDidChangeDeclarationsEmitter.fire(uriStr);
@@ -694,7 +809,23 @@ export class Workspace implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
-    if (this.folderTimer) clearTimeout(this.folderTimer);
+    if (this.folderTimer) { clearTimeout(this.folderTimer); this.folderTimer = undefined; }
+    if (this.watcherTimer) { clearTimeout(this.watcherTimer); this.watcherTimer = undefined; }
+    if (this.folderStatTimer) { clearTimeout(this.folderStatTimer); this.folderStatTimer = undefined; }
     for (const d of this.disposables) d.dispose();
+    this.openDocsMap.clear();
+    this.diskDocCache.clear();
+    this.inFlightReads.clear();
+    this.inFlightStale.clear();
+    this.diskStats.clear();
+    this.diskFingerprints.clear();
+    this.excludeRegexCache.clear();
+    this.staleUris.clear();
+    this.words.clear();
+    this.reads.clear();
+    this.indexedParentDirs.clear();
+    this.pendingWatcherUris.clear();
+    this.pendingFolderStats.clear();
+    this.index.clear();
   }
 }

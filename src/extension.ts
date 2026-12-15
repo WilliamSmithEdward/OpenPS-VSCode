@@ -34,8 +34,6 @@ export function activate(context: vscode.ExtensionContext): OpenPsApi {
   const settings = registerSettingsPage();
 
   context.subscriptions.push(
-    log,
-    workspace,
     ...registerProviders(workspace, tools),
     ...tools.disposables,
     ...todos.disposables,
@@ -50,9 +48,11 @@ export function activate(context: vscode.ExtensionContext): OpenPsApi {
     ...registerMove(workspace),
     vscode.commands.registerCommand('openps.reindex', () => workspace.scan()),
     vscode.commands.registerCommand('openps.showLog', () => log.show()),
+    workspace,
+    log,
   );
 
-  void workspace.scan();
+  void workspace.scan().catch(() => undefined);
 
   return {
     ready: async () => {

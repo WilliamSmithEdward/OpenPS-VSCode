@@ -292,6 +292,8 @@ class Parser {
   private pos = 0;
   private depth: number;
   tooDeep = false;
+  private matchingParen: Int32Array | undefined;
+  private matchingBracket: Int32Array | undefined;
 
   constructor(src: string, tokens: Token[], comments: Comment[], lexErrors: ParseError[], initialDepth = 0) {
     this.src = src;
@@ -426,7 +428,7 @@ class Parser {
           const savedErrs = this.errors.length;
           const attrs = this.tryParseLeadingAttributes();
           if (this.atKw('param') && !this.isFollowedByAssignEq()) {
-            attributes.push(...attrs);
+            for (const a of attrs) attributes.push(a);
             paramBlock = this.parseParamBlock(attrs);
             this.skipSeparators();
           } else {
@@ -480,9 +482,48 @@ class Parser {
     };
   }
 
+  private getMatchingParenTable(): Int32Array {
+    if (this.matchingParen) return this.matchingParen;
+    const n = this.tokens.length;
+    const table = new Int32Array(n).fill(-1);
+    const stack: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const tk = this.tokens[i];
+      if (tk.kind === 'op') {
+        if (tk.text === '(' || tk.text === '@(' || tk.text === '$(') {
+          stack.push(i);
+        } else if (tk.text === ')' && stack.length > 0) {
+          table[stack.pop()!] = i;
+        }
+      }
+    }
+    this.matchingParen = table;
+    return table;
+  }
+
+  private getMatchingBracketTable(): Int32Array {
+    if (this.matchingBracket) return this.matchingBracket;
+    const n = this.tokens.length;
+    const table = new Int32Array(n).fill(-1);
+    const stack: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const tk = this.tokens[i];
+      if (tk.kind === 'op') {
+        if (tk.text === '[') {
+          stack.push(i);
+        } else if (tk.text === ']' && stack.length > 0) {
+          table[stack.pop()!] = i;
+        }
+      }
+    }
+    this.matchingBracket = table;
+    return table;
+  }
+
   /**
    * Zero-parse token lookahead checking whether consecutive `[Attr(...)]` tokens immediately precede
    * `param` or `class`/`enum`, preventing exponential O(3^D) speculative parsing of nested scriptblocks.
+   * Uses a lazy O(N) paren-match table if a scan exceeds 128 tokens so unclosed `(` never causes O(N^2) rescans.
    */
   private looksLikeLeadingAttrBefore(target: 'param' | 'typeDecl'): boolean {
     let idx = this.pos;
@@ -497,17 +538,32 @@ class Parser {
         idx += 2;
       }
       if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== '(') return false;
-      idx++;
-      let parenDepth = 1;
-      while (idx < n && parenDepth > 0) {
-        const tk = this.tokens[idx];
-        if (tk.kind === 'op') {
-          if (tk.text === '(' || tk.text === '@(' || tk.text === '$(') parenDepth++;
-          else if (tk.text === ')') parenDepth--;
-        }
+      if (this.matchingParen) {
+        const close = this.matchingParen[idx];
+        if (close < 0) return false;
+        idx = close + 1;
+      } else {
+        const openIdx = idx;
         idx++;
+        let parenDepth = 1;
+        let steps = 0;
+        while (idx < n && parenDepth > 0) {
+          if (++steps > 128) {
+            const close = this.getMatchingParenTable()[openIdx];
+            if (close < 0) return false;
+            idx = close + 1;
+            parenDepth = 0;
+            break;
+          }
+          const tk = this.tokens[idx];
+          if (tk.kind === 'op') {
+            if (tk.text === '(' || tk.text === '@(' || tk.text === '$(') parenDepth++;
+            else if (tk.text === ')') parenDepth--;
+          }
+          idx++;
+        }
+        if (parenDepth !== 0) return false;
       }
-      if (parenDepth !== 0) return false;
       if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== ']') return false;
       idx++;
       count++;
@@ -665,95 +721,102 @@ class Parser {
 
   private parseTypeInner(): { baseName: string; baseNameSpan: Span; typeArgs: TypeNode[]; isArray: boolean } {
     const baseStart = this.cur().start;
-    let baseEnd = baseStart;
-    const parts: string[] = [];
-    if (this.cur().kind === 'ident' || this.cur().kind === 'keyword') {
-      const first = this.next();
-      parts.push(first.text);
-      baseEnd = first.end;
-      while (!this.atEnd()) {
-        if (
-          (this.atOp('.') || this.atOp('+'))
-          && (this.peek().kind === 'ident' || this.peek().kind === 'keyword')
-        ) {
-          const sep = this.next().text;
-          const seg = this.next();
-          parts.push(sep + seg.text);
-          baseEnd = seg.end;
-        } else if (this.cur().kind === 'ident' && this.cur().text.startsWith('`') && this.cur().start === baseEnd) {
-          // CLR generic arity suffix e.g. List`1, Dictionary`2
-          const arity = this.next();
-          parts.push(arity.text);
-          baseEnd = arity.end;
-          if (this.cur().kind === 'number' && this.cur().start === baseEnd) {
-            const more = this.next();
-            parts.push(more.text);
-            baseEnd = more.end;
-          }
-        } else {
-          break;
-        }
-      }
+    if (!this.enter()) {
+      return { baseName: '', baseNameSpan: { start: baseStart, end: baseStart }, typeArgs: [], isArray: false };
     }
-    const baseName = parts.join('');
-    const baseNameSpan: Span = { start: baseStart, end: baseEnd };
-    const typeArgs: TypeNode[] = [];
-    let isArray = false;
-
-    while (this.atOp('[')) {
-      if (this.peek().kind === 'op' && (this.peek().text === ']' || this.peek().text === ',')) {
-        // Array rank [] or [,]
-        isArray = true;
-        this.next();
-        while (this.eatOp(',')) {
-          // multi-dim rank
-        }
-        this.eatOp(']');
-      } else {
-        // Generic type args `[string, int]` or assembly-qualified `[[System.String, mscorlib]]`
-        this.next(); // '['
-        while (!this.atEnd() && !this.atOp(']')) {
-          const before = this.pos;
-          if (this.atOp('[')) {
-            const subNode = this.parseTypeLiteral();
-            if (subNode) typeArgs.push(subNode);
+    try {
+      let baseEnd = baseStart;
+      const parts: string[] = [];
+      if (this.cur().kind === 'ident' || this.cur().kind === 'keyword') {
+        const first = this.next();
+        parts.push(first.text);
+        baseEnd = first.end;
+        while (!this.atEnd()) {
+          if (
+            (this.atOp('.') || this.atOp('+'))
+            && (this.peek().kind === 'ident' || this.peek().kind === 'keyword')
+          ) {
+            const sep = this.next().text;
+            const seg = this.next();
+            parts.push(sep + seg.text);
+            baseEnd = seg.end;
+          } else if (this.cur().kind === 'ident' && this.cur().text.startsWith('`') && this.cur().start === baseEnd) {
+            // CLR generic arity suffix e.g. List`1, Dictionary`2
+            const arity = this.next();
+            parts.push(arity.text);
+            baseEnd = arity.end;
+            if (this.cur().kind === 'number' && this.cur().start === baseEnd) {
+              const more = this.next();
+              parts.push(more.text);
+              baseEnd = more.end;
+            }
           } else {
-            const argStart = this.cur().start;
-            const sub = this.parseTypeInner();
-            const argEnd = Math.max(argStart, this.prev().end);
-            typeArgs.push({
-              kind: 'TypeNode',
-              start: argStart,
-              end: argEnd,
-              text: this.src.slice(argStart, argEnd).trim(),
-              baseName: sub.baseName,
-              baseNameSpan: sub.baseNameSpan,
-              typeArgs: sub.typeArgs,
-              isArray: sub.isArray,
-            });
+            break;
           }
-          if (!this.eatOp(',')) break;
-          if (this.pos === before) this.next();
         }
-        this.eatOp(']');
       }
-    }
-    // Nested CLR types after generic args (e.g. `[Dictionary[string, int]+KeyCollection]` or `+Enumerator[]`)
-    while (!this.atEnd() && (this.atOp('+') || this.atOp('.')) && (this.peek().kind === 'ident' || this.peek().kind === 'keyword')) {
-      this.next(); // '+' or '.'
-      this.next(); // nested type segment
+      const baseName = parts.join('');
+      const baseNameSpan: Span = { start: baseStart, end: baseEnd };
+      const typeArgs: TypeNode[] = [];
+      let isArray = false;
+
       while (this.atOp('[')) {
         if (this.peek().kind === 'op' && (this.peek().text === ']' || this.peek().text === ',')) {
+          // Array rank [] or [,]
           isArray = true;
           this.next();
-          while (this.eatOp(',')) { /* multi-dim rank */ }
+          while (this.eatOp(',')) {
+            // multi-dim rank
+          }
           this.eatOp(']');
         } else {
-          break;
+          // Generic type args `[string, int]` or assembly-qualified `[[System.String, mscorlib]]`
+          this.next(); // '['
+          while (!this.atEnd() && !this.atOp(']')) {
+            const before = this.pos;
+            if (this.atOp('[')) {
+              const subNode = this.parseTypeLiteral();
+              if (subNode) typeArgs.push(subNode);
+            } else {
+              const argStart = this.cur().start;
+              const sub = this.parseTypeInner();
+              const argEnd = Math.max(argStart, this.prev().end);
+              typeArgs.push({
+                kind: 'TypeNode',
+                start: argStart,
+                end: argEnd,
+                text: this.src.slice(argStart, argEnd).trim(),
+                baseName: sub.baseName,
+                baseNameSpan: sub.baseNameSpan,
+                typeArgs: sub.typeArgs,
+                isArray: sub.isArray,
+              });
+            }
+            if (!this.eatOp(',')) break;
+            if (this.pos === before) this.next();
+          }
+          this.eatOp(']');
         }
       }
+      // Nested CLR types after generic args (e.g. `[Dictionary[string, int]+KeyCollection]` or `+Enumerator[]`)
+      while (!this.atEnd() && (this.atOp('+') || this.atOp('.')) && (this.peek().kind === 'ident' || this.peek().kind === 'keyword')) {
+        this.next(); // '+' or '.'
+        this.next(); // nested type segment
+        while (this.atOp('[')) {
+          if (this.peek().kind === 'op' && (this.peek().text === ']' || this.peek().text === ',')) {
+            isArray = true;
+            this.next();
+            while (this.eatOp(',')) { /* multi-dim rank */ }
+            this.eatOp(']');
+          } else {
+            break;
+          }
+        }
+      }
+      return { baseName, baseNameSpan, typeArgs, isArray };
+    } finally {
+      this.leave();
     }
-    return { baseName, baseNameSpan, typeArgs, isArray };
   }
 
   private parseParamBlock(leadingAttrs: AttributeNode[]): ParamBlockNode {
@@ -1312,9 +1375,27 @@ class Parser {
 
   private looksLikeStaticMemberType(): boolean {
     if (!this.atOp('[')) return false;
+    if (this.matchingBracket) {
+      const close = this.matchingBracket[this.pos];
+      if (close < 0) return false;
+      for (let i = this.pos + 1; i <= close; i++) {
+        if (this.tokens[i].lineBreakBefore) return false;
+      }
+      const after = this.tokens[close + 1];
+      return Boolean(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '::');
+    }
     let depth = 0;
     let off = 0;
     while (true) {
+      if (off > 64) {
+        const close = this.getMatchingBracketTable()[this.pos];
+        if (close < 0) return false;
+        for (let i = this.pos + 1; i <= close; i++) {
+          if (this.tokens[i].lineBreakBefore) return false;
+        }
+        const after = this.tokens[close + 1];
+        return Boolean(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '::');
+      }
       const t = this.peek(off);
       if (t.kind === 'eof' || (off > 0 && t.lineBreakBefore)) return false;
       if (t.kind === 'op' && t.text === '[') depth++;
@@ -1568,57 +1649,65 @@ class Parser {
    * and right-associative chained assignments (`$a = $b = 0`).
    */
   private parseRhsValue(): Expr {
-    if (this.atOp(':') && (this.peek().kind === 'ident' || this.peek().kind === 'keyword') && !this.peek().lineBreakBefore) {
-      this.next();
-      this.next();
+    if (!this.enter()) {
+      const t = this.cur();
+      return { kind: 'LiteralExpr', start: t.start, end: t.start, litKind: 'null', raw: '', value: null };
     }
-    const cf = this.tryParseControlFlowStmt();
-    if (cf) {
-      let expr: Expr = { kind: 'StmtExpr', start: cf.start, end: cf.end, stmt: cf };
+    try {
+      if (this.atOp(':') && (this.peek().kind === 'ident' || this.peek().kind === 'keyword') && !this.peek().lineBreakBefore) {
+        this.next();
+        this.next();
+      }
+      const cf = this.tryParseControlFlowStmt();
+      if (cf) {
+        let expr: Expr = { kind: 'StmtExpr', start: cf.start, end: cf.end, stmt: cf };
+        if (this.atOp('|')) {
+          const elements: Expr[] = [expr];
+          while (this.eatOp('|')) {
+            if (this.atEnd() || this.atOp('}') || this.atOp(')') || this.atOp(';')) break;
+            elements.push(this.parsePipelineElement());
+          }
+          expr = { kind: 'PipelineExpr', start: elements[0].start, end: elements[elements.length - 1].end, elements };
+        }
+        return expr;
+      }
+
+      const first = this.parsePipelineElement();
+
+      // Chained assignment: `$a = $b = 0`
+      if (!this.cur().lineBreakBefore && this.cur().kind === 'op' && ASSIGN_OPS.has(this.cur().text)) {
+        const opTok = this.next();
+        const val = this.parseRhsValue();
+        const assign: Stmt = {
+          kind: 'AssignStmt',
+          start: first.start,
+          end: val.end,
+          operator: opTok.text,
+          opSpan: { start: opTok.start, end: opTok.end },
+          target: first,
+          value: val,
+        };
+        return { kind: 'StmtExpr', start: assign.start, end: assign.end, stmt: assign };
+      }
+
       if (this.atOp('|')) {
-        const elements: Expr[] = [expr];
+        const elements: Expr[] = [first];
         while (this.eatOp('|')) {
           if (this.atEnd() || this.atOp('}') || this.atOp(')') || this.atOp(';')) break;
           elements.push(this.parsePipelineElement());
         }
-        expr = { kind: 'PipelineExpr', start: elements[0].start, end: elements[elements.length - 1].end, elements };
+        return {
+          kind: 'PipelineExpr',
+          start: elements[0].start,
+          end: elements[elements.length - 1].end,
+          elements,
+        };
       }
-      return expr;
+
+      return first;
+    } finally {
+      this.leave();
     }
-
-    const first = this.parsePipelineElement();
-
-    // Chained assignment: `$a = $b = 0`
-    if (!this.cur().lineBreakBefore && this.cur().kind === 'op' && ASSIGN_OPS.has(this.cur().text)) {
-      const opTok = this.next();
-      const val = this.parseRhsValue();
-      const assign: Stmt = {
-        kind: 'AssignStmt',
-        start: first.start,
-        end: val.end,
-        operator: opTok.text,
-        opSpan: { start: opTok.start, end: opTok.end },
-        target: first,
-        value: val,
-      };
-      return { kind: 'StmtExpr', start: assign.start, end: assign.end, stmt: assign };
-    }
-
-    if (this.atOp('|')) {
-      const elements: Expr[] = [first];
-      while (this.eatOp('|')) {
-        if (this.atEnd() || this.atOp('}') || this.atOp(')') || this.atOp(';')) break;
-        elements.push(this.parsePipelineElement());
-      }
-      return {
-        kind: 'PipelineExpr',
-        start: elements[0].start,
-        end: elements[elements.length - 1].end,
-        elements,
-      };
-    }
-
-    return first;
   }
 
   private parsePipelineOrAssignment(): Stmt {
@@ -1697,22 +1786,30 @@ class Parser {
   }
 
   private parseAssignOrExpr(): Expr {
-    const left = this.parseExpression(false);
-    if (!this.cur().lineBreakBefore && this.cur().kind === 'op' && ASSIGN_OPS.has(this.cur().text)) {
-      const opTok = this.next();
-      const right = this.startsCommandMode() ? this.parseCommandExpr() : this.parseAssignOrExpr();
-      const assign: Stmt = {
-        kind: 'AssignStmt',
-        start: left.start,
-        end: right.end,
-        operator: opTok.text,
-        opSpan: { start: opTok.start, end: opTok.end },
-        target: left,
-        value: right,
-      };
-      return { kind: 'StmtExpr', start: assign.start, end: assign.end, stmt: assign };
+    if (!this.enter()) {
+      const t = this.cur();
+      return { kind: 'LiteralExpr', start: t.start, end: t.start, litKind: 'null', raw: '', value: null };
     }
-    return left;
+    try {
+      const left = this.parseExpression(false);
+      if (!this.cur().lineBreakBefore && this.cur().kind === 'op' && ASSIGN_OPS.has(this.cur().text)) {
+        const opTok = this.next();
+        const right = this.startsCommandMode() ? this.parseCommandExpr() : this.parseAssignOrExpr();
+        const assign: Stmt = {
+          kind: 'AssignStmt',
+          start: left.start,
+          end: right.end,
+          operator: opTok.text,
+          opSpan: { start: opTok.start, end: opTok.end },
+          target: left,
+          value: right,
+        };
+        return { kind: 'StmtExpr', start: assign.start, end: assign.end, stmt: assign };
+      }
+      return left;
+    } finally {
+      this.leave();
+    }
   }
 
   /**
@@ -1842,7 +1939,7 @@ class Parser {
       if (tok.kind === 'variable') {
         parts.push(parseVarToken(tok));
       } else if (tok.kind === 'string' && tok.expandable && tok.text.includes('$')) {
-        parts.push(...this.parseExpandableParts(tok));
+        for (const ep of this.parseExpandableParts(tok)) parts.push(ep);
       }
     }
     const end = Math.max(start, this.prev().end);
@@ -2054,42 +2151,46 @@ class Parser {
   }
 
   private parseCommandArgSingle(): Expr {
-    const c = this.cur();
-    // Unary array wrapper in command mode: `Write-Output ,$arr`, `Write-Output ,@()`
-    if (this.atOp(',')) {
-      const op = this.next();
-      const operand = this.parseCommandArgSingle();
-      return {
-        kind: 'UnaryExpr',
-        start: op.start,
-        end: operand.end,
-        operator: ',',
-        opSpan: { start: op.start, end: op.end },
-        prefix: true,
-        operand,
-      };
+    // Iterative unary array wrapper in command mode: `Write-Output ,$arr`, `Write-Output ,@()`
+    const commaOps: Token[] = [];
+    while (this.atOp(',')) {
+      commaOps.push(this.next());
     }
+    const c = this.cur();
+    let result: Expr;
     // Variable-prefixed expandable bareword (e.g. `$env:TEMP\app.log`, `$PSScriptRoot/lib.ps1`, `$name-backup`)
     if (this.isExpandableBarewordHead()) {
-      return this.parseExpandableBareword();
-    }
-    // Structured expressions in command argument position (NOT `[`, which starts wildcards `[a-z]*` in command mode)
-    if (
+      result = this.parseExpandableBareword();
+    } else if (
+      // Structured expressions in command argument position (NOT `[`, which starts wildcards `[a-z]*` in command mode)
       c.kind === 'variable'
       || c.kind === 'string'
       || (c.kind === 'number' && !this.isNumericBareword())
       || (c.kind === 'op' && (c.text === '(' || c.text === '@(' || c.text === '@{' || c.text === '$(' || c.text === '{'))
     ) {
-      return this.parsePostfixExpr();
-    }
-    // Negative number `-1`
-    if (this.atOp('-') && this.peek().kind === 'number' && this.peek().start === c.end) {
+      result = this.parsePostfixExpr();
+    } else if (this.atOp('-') && this.peek().kind === 'number' && this.peek().start === c.end) {
+      // Negative number `-1`
       const op = this.next();
       const num = this.parsePrimaryExpr();
-      return { kind: 'UnaryExpr', start: op.start, end: num.end, operator: '-', opSpan: { start: op.start, end: op.end }, prefix: true, operand: num };
+      result = { kind: 'UnaryExpr', start: op.start, end: num.end, operator: '-', opSpan: { start: op.start, end: op.end }, prefix: true, operand: num };
+    } else {
+      // Bareword argument (`./src/app.ps1`, `[a-z]*.json`, `5.0.0`, `10.0.0.1`, `Stop`, `UTF8`, `https://...`, `--msg="fix $bug"`)
+      result = this.parseExpandableBareword();
     }
-    // Bareword argument (`./src/app.ps1`, `[a-z]*.json`, `5.0.0`, `10.0.0.1`, `Stop`, `UTF8`, `https://...`, `--msg="fix $bug"`)
-    return this.parseExpandableBareword();
+    for (let i = commaOps.length - 1; i >= 0; i--) {
+      const op = commaOps[i];
+      result = {
+        kind: 'UnaryExpr',
+        start: op.start,
+        end: result.end,
+        operator: ',',
+        opSpan: { start: op.start, end: op.end },
+        prefix: true,
+        operand: result,
+      };
+    }
+    return result;
   }
 
   private parseExpression(allowComma: boolean): Expr {
@@ -2126,9 +2227,33 @@ class Parser {
       if (prec === undefined || prec < minPrec) break;
 
       const opTok = this.next();
-      // `??` is right-associative; all other binary ops are left-associative
-      const nextMin = key === '??' ? prec : prec + 1;
-      const right = this.parseBinaryExpr(nextMin, allowComma);
+      // `??` is right-associative (parsed iteratively to avoid stack overflow on long `??` chains)
+      if (key === '??') {
+        const operands: Expr[] = [left];
+        const opToks: Token[] = [opTok];
+        operands.push(this.parseBinaryExpr(prec + 1, allowComma));
+        while (!this.atEnd() && !this.cur().lineBreakBefore && this.atOp('??')) {
+          opToks.push(this.next());
+          operands.push(this.parseBinaryExpr(prec + 1, allowComma));
+        }
+        let acc = operands[operands.length - 1];
+        for (let i = opToks.length - 1; i >= 0; i--) {
+          const lhs = operands[i];
+          const ot = opToks[i];
+          acc = {
+            kind: 'BinaryExpr',
+            start: lhs.start,
+            end: acc.end,
+            operator: '??',
+            opSpan: { start: ot.start, end: ot.end },
+            left: lhs,
+            right: acc,
+          };
+        }
+        left = acc;
+        continue;
+      }
+      const right = this.parseBinaryExpr(prec + 1, allowComma);
       left = {
         kind: 'BinaryExpr',
         start: left.start,
@@ -2183,80 +2308,88 @@ class Parser {
   }
 
   private parseUnaryExpr(): Expr {
-    const t = this.cur();
-    const tLower = t.kind === 'dashOp' ? t.text.toLowerCase() : '';
-    if (
-      (t.kind === 'op' && (t.text === '!' || t.text === '-' || t.text === '+' || t.text === '++' || t.text === '--' || t.text === ','))
-      || (t.kind === 'dashOp' && (tLower === '-not' || tLower === '-bnot' || tLower === '-split' || tLower === '-isplit' || tLower === '-csplit' || tLower === '-join'))
-    ) {
-      const op = this.next();
-      const operand = this.parseUnaryExpr();
-      return {
-        kind: 'UnaryExpr',
-        start: op.start,
-        end: operand.end,
-        operator: op.text.toLowerCase(),
-        opSpan: { start: op.start, end: op.end },
-        prefix: true,
-        operand,
-      };
+    if (!this.enter()) {
+      const t = this.cur();
+      return { kind: 'LiteralExpr', start: t.start, end: t.start, litKind: 'null', raw: '', value: null };
     }
-
-    // Attribute-constrained variable or type literal / cast:
-    // `[ValidateSet('a', 'b')][string]$mode = 'a'`, `[PSCustomObject]@{...}`, `[Math]::PI`
-    if (this.atOp('[')) {
-      const attr = this.tryParseAttribute();
-      if (attr) {
-        const attrs: AttributeNode[] = [attr];
-        while (this.atOp('[')) {
-          const nextAttr = this.tryParseAttribute();
-          if (!nextAttr) break;
-          attrs.push(nextAttr);
-        }
-        const canContinueAttr = !this.atEnd()
-          && !this.atOp(')')
-          && !this.atOp(',')
-          && !this.atOp('}')
-          && !this.atOp(';')
-          && (!this.cur().lineBreakBefore || this.cur().kind === 'variable' || this.atOp('['));
-        if (canContinueAttr) {
-          const inner = this.parseUnaryExpr();
-          return {
-            kind: 'AttributedExpr',
-            start: attrs[0].start,
-            end: inner.end,
-            attributes: attrs,
-            expr: inner,
-          };
-        }
-        return { kind: 'LiteralExpr', start: attr.start, end: attrs[attrs.length - 1].end, litKind: 'null', raw: '', value: null };
+    try {
+      const t = this.cur();
+      const tLower = t.kind === 'dashOp' ? t.text.toLowerCase() : '';
+      if (
+        (t.kind === 'op' && (t.text === '!' || t.text === '-' || t.text === '+' || t.text === '++' || t.text === '--' || t.text === ','))
+        || (t.kind === 'dashOp' && (tLower === '-not' || tLower === '-bnot' || tLower === '-split' || tLower === '-isplit' || tLower === '-csplit' || tLower === '-join'))
+      ) {
+        const op = this.next();
+        const operand = this.parseUnaryExpr();
+        return {
+          kind: 'UnaryExpr',
+          start: op.start,
+          end: operand.end,
+          operator: op.text.toLowerCase(),
+          opSpan: { start: op.start, end: op.end },
+          prefix: true,
+          operand,
+        };
       }
 
-      const typeNode = this.parseTypeLiteral()!;
-      // Static member access `[Type]::Member` -> let postfix loop handle `::`
-      if (!this.cur().lineBreakBefore && this.atOp('::')) {
+      // Attribute-constrained variable or type literal / cast:
+      // `[ValidateSet('a', 'b')][string]$mode = 'a'`, `[PSCustomObject]@{...}`, `[Math]::PI`
+      if (this.atOp('[')) {
+        const attr = this.tryParseAttribute();
+        if (attr) {
+          const attrs: AttributeNode[] = [attr];
+          while (this.atOp('[')) {
+            const nextAttr = this.tryParseAttribute();
+            if (!nextAttr) break;
+            attrs.push(nextAttr);
+          }
+          const canContinueAttr = !this.atEnd()
+            && !this.atOp(')')
+            && !this.atOp(',')
+            && !this.atOp('}')
+            && !this.atOp(';')
+            && (!this.cur().lineBreakBefore || this.cur().kind === 'variable' || this.atOp('['));
+          if (canContinueAttr) {
+            const inner = this.parseUnaryExpr();
+            return {
+              kind: 'AttributedExpr',
+              start: attrs[0].start,
+              end: inner.end,
+              attributes: attrs,
+              expr: inner,
+            };
+          }
+          return { kind: 'LiteralExpr', start: attr.start, end: attrs[attrs.length - 1].end, litKind: 'null', raw: '', value: null };
+        }
+
+        const typeNode = this.parseTypeLiteral()!;
+        // Static member access `[Type]::Member` -> let postfix loop handle `::`
+        if (!this.cur().lineBreakBefore && this.atOp('::')) {
+          return this.parsePostfixRest(typeNode);
+        }
+        // Cast if immediately followed on same line by an operand
+        const n = this.cur();
+        const nDash = n.kind === 'dashOp' ? n.text.toLowerCase() : '';
+        if (
+          !n.lineBreakBefore
+          && (
+            n.kind === 'variable'
+            || n.kind === 'string'
+            || n.kind === 'number'
+            || (n.kind === 'op' && (n.text === '(' || n.text === '@{' || n.text === '@(' || n.text === '$(' || n.text === '[' || n.text === '{' || n.text === '-' || n.text === '+' || n.text === '!' || n.text === '++' || n.text === '--'))
+            || (n.kind === 'dashOp' && (nDash === '-not' || nDash === '-bnot' || nDash === '-split' || nDash === '-isplit' || nDash === '-csplit' || nDash === '-join'))
+          )
+        ) {
+          const inner = this.parseUnaryExpr();
+          return { kind: 'CastExpr', start: typeNode.start, end: inner.end, type: typeNode, expr: inner };
+        }
         return this.parsePostfixRest(typeNode);
       }
-      // Cast if immediately followed on same line by an operand
-      const n = this.cur();
-      const nDash = n.kind === 'dashOp' ? n.text.toLowerCase() : '';
-      if (
-        !n.lineBreakBefore
-        && (
-          n.kind === 'variable'
-          || n.kind === 'string'
-          || n.kind === 'number'
-          || (n.kind === 'op' && (n.text === '(' || n.text === '@{' || n.text === '@(' || n.text === '$(' || n.text === '[' || n.text === '{' || n.text === '-' || n.text === '+' || n.text === '!' || n.text === '++' || n.text === '--'))
-          || (n.kind === 'dashOp' && (nDash === '-not' || nDash === '-bnot' || nDash === '-split' || nDash === '-isplit' || nDash === '-csplit' || nDash === '-join'))
-        )
-      ) {
-        const inner = this.parseUnaryExpr();
-        return { kind: 'CastExpr', start: typeNode.start, end: inner.end, type: typeNode, expr: inner };
-      }
-      return this.parsePostfixRest(typeNode);
-    }
 
-    return this.parsePostfixExpr();
+      return this.parsePostfixExpr();
+    } finally {
+      this.leave();
+    }
   }
 
   private parsePostfixExpr(): Expr {
@@ -2493,7 +2626,7 @@ class Parser {
           if (stmt.kind === 'ExprStmt') {
             // Flatten implicit comma ArrayExpr inside `@('a', 'b')`
             if (stmt.expr.kind === 'ArrayExpr' && !stmt.expr.explicit) {
-              elements.push(...stmt.expr.elements);
+              for (const el of stmt.expr.elements) elements.push(el);
             } else {
               elements.push(stmt.expr);
             }
@@ -2581,96 +2714,103 @@ class Parser {
   private parseHashtable(): HashtableExpr {
     const start = this.next().start; // '@{'
     const entries: HashEntry[] = [];
-    while (!this.atEnd() && !this.atOp('}')) {
-      this.skipSeparators();
-      if (this.atOp('}')) break;
-      const before = this.pos;
-      const kTok = this.cur();
-      let key = '';
-      let keySpan: Span = { start: kTok.start, end: kTok.end };
-      let keyExpr: Expr | undefined;
-      let keyIsStatic = true;
-      let keyLitKind: 'string' | 'number' | undefined;
-
-      if (kTok.kind === 'string') {
-        const lit = this.parsePrimaryExpr() as LiteralExpr;
-        keySpan = { start: lit.start, end: lit.end };
-        if (lit.parts && lit.parts.length > 0) {
-          keyExpr = lit;
-          keyIsStatic = false;
-          key = lit.raw;
-        } else {
-          key = typeof lit.value === 'string' ? lit.value : '';
-          keyLitKind = 'string';
-        }
-      } else if (kTok.kind === 'ident' || kTok.kind === 'keyword' || kTok.kind === 'number') {
-        key = this.next().text;
-        keyLitKind = kTok.kind === 'number' ? 'number' : 'string';
-        // Absorb contiguous unquoted key segments like `a.b-c`, `7.4.0`, `2fa`, `2024-01-15`
-        while (
-          !this.atEnd()
-          && !this.cur().lineBreakBefore
-          && this.cur().start === this.prev().end
-        ) {
-          const nxt = this.cur();
-          if (
-            nxt.kind === 'ident'
-            || nxt.kind === 'keyword'
-            || nxt.kind === 'number'
-            || nxt.kind === 'param'
-            || nxt.kind === 'dashOp'
-            || (nxt.kind === 'op' && (nxt.text === '.' || nxt.text === '-'))
-          ) {
-            key += this.next().text;
-            keyLitKind = 'string';
-          } else {
-            break;
-          }
-        }
-        keySpan = { start: kTok.start, end: this.prev().end };
-      } else if (kTok.kind === 'param' || kTok.kind === 'dashOp') {
-        key = this.next().text;
-        keySpan = { start: kTok.start, end: kTok.end };
-        keyLitKind = 'string';
-      } else if (this.atOp('-') && this.peek().kind === 'number' && this.peek().start === kTok.end) {
-        this.next(); // '-'
-        const numTok = this.next();
-        key = '-' + numTok.text;
-        keySpan = { start: kTok.start, end: numTok.end };
-        keyLitKind = 'number';
-      } else if (kTok.kind === 'variable' || this.atOp('(') || this.atOp('$(') || this.atOp('[')) {
-        keyExpr = this.atOp('[') ? this.parseUnaryExpr() : this.parsePostfixExpr();
-        keySpan = { start: keyExpr.start, end: keyExpr.end };
-        keyIsStatic = false;
-        key = this.src.slice(keyExpr.start, keyExpr.end);
-      } else {
-        this.err(kTok.start, kTok.end, 'Expected hashtable key.');
-        this.next();
-        continue;
-      }
-
-      if (!this.eatOp('=')) {
-        this.err(this.cur().start, this.cur().end, "Expected '=' after hashtable key.");
-        if (this.pos === before) this.next();
-        continue;
-      }
-      const value = this.parseRhsValue();
-      entries.push({
-        kind: 'HashEntry',
-        start: keySpan.start,
-        end: value.end,
-        key,
-        keySpan,
-        keyExpr,
-        keyIsStatic,
-        keyLitKind,
-        value,
-      });
-      this.skipSeparators();
-      if (this.pos === before) this.next();
+    if (!this.enter()) {
+      return { kind: 'HashtableExpr', start, end: this.prev().end, entries };
     }
-    const end = this.expectOp('}') ? this.prev().end : this.cur().start;
-    return { kind: 'HashtableExpr', start, end, entries };
+    try {
+      while (!this.atEnd() && !this.atOp('}')) {
+        this.skipSeparators();
+        if (this.atOp('}')) break;
+        const before = this.pos;
+        const kTok = this.cur();
+        let key = '';
+        let keySpan: Span = { start: kTok.start, end: kTok.end };
+        let keyExpr: Expr | undefined;
+        let keyIsStatic = true;
+        let keyLitKind: 'string' | 'number' | undefined;
+
+        if (kTok.kind === 'string') {
+          const lit = this.parsePrimaryExpr() as LiteralExpr;
+          keySpan = { start: lit.start, end: lit.end };
+          if (lit.parts && lit.parts.length > 0) {
+            keyExpr = lit;
+            keyIsStatic = false;
+            key = lit.raw;
+          } else {
+            key = typeof lit.value === 'string' ? lit.value : '';
+            keyLitKind = 'string';
+          }
+        } else if (kTok.kind === 'ident' || kTok.kind === 'keyword' || kTok.kind === 'number') {
+          key = this.next().text;
+          keyLitKind = kTok.kind === 'number' ? 'number' : 'string';
+          // Absorb contiguous unquoted key segments like `a.b-c`, `7.4.0`, `2fa`, `2024-01-15`
+          while (
+            !this.atEnd()
+            && !this.cur().lineBreakBefore
+            && this.cur().start === this.prev().end
+          ) {
+            const nxt = this.cur();
+            if (
+              nxt.kind === 'ident'
+              || nxt.kind === 'keyword'
+              || nxt.kind === 'number'
+              || nxt.kind === 'param'
+              || nxt.kind === 'dashOp'
+              || (nxt.kind === 'op' && (nxt.text === '.' || nxt.text === '-'))
+            ) {
+              key += this.next().text;
+              keyLitKind = 'string';
+            } else {
+              break;
+            }
+          }
+          keySpan = { start: kTok.start, end: this.prev().end };
+        } else if (kTok.kind === 'param' || kTok.kind === 'dashOp') {
+          key = this.next().text;
+          keySpan = { start: kTok.start, end: kTok.end };
+          keyLitKind = 'string';
+        } else if (this.atOp('-') && this.peek().kind === 'number' && this.peek().start === kTok.end) {
+          this.next(); // '-'
+          const numTok = this.next();
+          key = '-' + numTok.text;
+          keySpan = { start: kTok.start, end: numTok.end };
+          keyLitKind = 'number';
+        } else if (kTok.kind === 'variable' || this.atOp('(') || this.atOp('$(') || this.atOp('[')) {
+          keyExpr = this.atOp('[') ? this.parseUnaryExpr() : this.parsePostfixExpr();
+          keySpan = { start: keyExpr.start, end: keyExpr.end };
+          keyIsStatic = false;
+          key = this.src.slice(keyExpr.start, keyExpr.end);
+        } else {
+          this.err(kTok.start, kTok.end, 'Expected hashtable key.');
+          this.next();
+          continue;
+        }
+
+        if (!this.eatOp('=')) {
+          this.err(this.cur().start, this.cur().end, "Expected '=' after hashtable key.");
+          if (this.pos === before) this.next();
+          continue;
+        }
+        const value = this.parseRhsValue();
+        entries.push({
+          kind: 'HashEntry',
+          start: keySpan.start,
+          end: value.end,
+          key,
+          keySpan,
+          keyExpr,
+          keyIsStatic,
+          keyLitKind,
+          value,
+        });
+        this.skipSeparators();
+        if (this.pos === before) this.next();
+      }
+      const end = this.expectOp('}') ? this.prev().end : this.cur().start;
+      return { kind: 'HashtableExpr', start, end, entries };
+    } finally {
+      this.leave();
+    }
   }
 
   /**

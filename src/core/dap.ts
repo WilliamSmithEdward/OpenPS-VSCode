@@ -12,7 +12,9 @@ export interface PathMapping {
 function normSlash(p: string): string {
   const s = p.replace(/\\/g, '/');
   if (s === '/') return '/';
-  return s.replace(/\/+$/, '');
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return end === s.length ? s : s.slice(0, end);
 }
 
 function joinMappedPath(targetRoot: string, suffix: string): string {
@@ -252,16 +254,15 @@ export function buildDebugBootstrap(
     `    return ,$list.ToArray()`,
     `}`,
     `$__outCol = [System.Management.Automation.PSDataCollection[System.Management.Automation.PSObject]]::new()`,
-    `$__streamCursors = @{ out = 0; err = 0; warn = 0; verb = 0; info = 0; dbg = 0 }`,
     `$__ps = [System.Management.Automation.PowerShell]::Create()`,
     `$__ps.Runspace = $__rs`,
     `function Flush-OpenPsStreams {`,
-    `    while ($__streamCursors.out -lt $__outCol.Count) { $s = $__outCol[$__streamCursors.out++]; Send-OpenPsEvent @{ event = 'output'; category = 'stdout'; text = ([string]$s) } }`,
-    `    while ($__streamCursors.err -lt $__ps.Streams.Error.Count) { $s = $__ps.Streams.Error[$__streamCursors.err++]; Send-OpenPsEvent @{ event = 'output'; category = 'stderr'; text = $s.ToString() } }`,
-    `    while ($__streamCursors.warn -lt $__ps.Streams.Warning.Count) { $s = $__ps.Streams.Warning[$__streamCursors.warn++]; Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'WARNING: ' + ([string]$s) } }`,
-    `    while ($__streamCursors.verb -lt $__ps.Streams.Verbose.Count) { $s = $__ps.Streams.Verbose[$__streamCursors.verb++]; Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'VERBOSE: ' + ([string]$s) } }`,
-    `    while ($__streamCursors.info -lt $__ps.Streams.Information.Count) { $s = $__ps.Streams.Information[$__streamCursors.info++]; Send-OpenPsEvent @{ event = 'output'; category = 'stdout'; text = ([string]$s) } }`,
-    `    while ($__streamCursors.dbg -lt $__ps.Streams.Debug.Count) { $s = $__ps.Streams.Debug[$__streamCursors.dbg++]; Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'DEBUG: ' + ([string]$s) } }`,
+    `    foreach ($s in $__outCol.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'stdout'; text = ([string]$s) } }`,
+    `    foreach ($s in $__ps.Streams.Error.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'stderr'; text = $s.ToString() } }`,
+    `    foreach ($s in $__ps.Streams.Warning.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'WARNING: ' + ([string]$s) } }`,
+    `    foreach ($s in $__ps.Streams.Verbose.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'VERBOSE: ' + ([string]$s) } }`,
+    `    foreach ($s in $__ps.Streams.Information.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'stdout'; text = ([string]$s) } }`,
+    `    foreach ($s in $__ps.Streams.Debug.ReadAll()) { Send-OpenPsEvent @{ event = 'output'; category = 'console'; text = 'DEBUG: ' + ([string]$s) } }`,
     `}`,
     `$__stopHandler = {`,
     `    param($sender, $e)`,

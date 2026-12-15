@@ -321,14 +321,36 @@ export function documentLinks(doc: ScriptDoc): DocLink[] {
     urlRe.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = urlRe.exec(c.text)) !== null) {
-      let url = m[0];
-      // Trim trailing sentence/enclosing punctuation not balanced within URL
-      while (url.length > 0 && /[.,;:!?\]})]+$/.test(url)) {
-        const lastCh = url[url.length - 1];
-        if (lastCh === ')' && (url.match(/\(/g)?.length ?? 0) >= (url.match(/\)/g)?.length ?? 0)) break;
-        if (lastCh === ']' && (url.match(/\[/g)?.length ?? 0) >= (url.match(/\]/g)?.length ?? 0)) break;
-        url = url.slice(0, -1);
+      let end = m[0].length;
+      let openParens = 0;
+      let closeParens = 0;
+      let openBrackets = 0;
+      let closeBrackets = 0;
+      for (let i = 0; i < end; i++) {
+        const ch = m[0].charCodeAt(i);
+        if (ch === 40) openParens++;
+        else if (ch === 41) closeParens++;
+        else if (ch === 91) openBrackets++;
+        else if (ch === 93) closeBrackets++;
       }
+      // Trim trailing sentence/enclosing punctuation not balanced within URL in O(N)
+      while (end > 0) {
+        const ch = m[0].charCodeAt(end - 1);
+        if (ch === 41) { // ')'
+          if (openParens >= closeParens) break;
+          closeParens--;
+          end--;
+        } else if (ch === 93) { // ']'
+          if (openBrackets >= closeBrackets) break;
+          closeBrackets--;
+          end--;
+        } else if (ch === 46 || ch === 44 || ch === 59 || ch === 58 || ch === 33 || ch === 63 || ch === 125) {
+          end--;
+        } else {
+          break;
+        }
+      }
+      const url = end === m[0].length ? m[0] : m[0].slice(0, end);
       if (!url) continue;
       out.push({
         start: c.start + m.index,

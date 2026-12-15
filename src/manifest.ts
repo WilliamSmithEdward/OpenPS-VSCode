@@ -44,6 +44,7 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
   const codeLensEmitter = new vscode.EventEmitter<void>();
   const validateTimers = new Map<string, NodeJS.Timeout>();
   const excludeCache = new Map<string, RegExp[]>();
+  let disposed = false;
 
   const getExcludes = (cfg: vscode.WorkspaceConfiguration): RegExp[] => {
     const pats = cfg.get<string[]>('diagnostics.exclude', []);
@@ -57,7 +58,7 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
   };
 
   const validateManifest = (document: vscode.TextDocument) => {
-    if (document.uri.scheme !== 'file' || !document.uri.fsPath.toLowerCase().endsWith('.psd1')) return;
+    if (disposed || document.uri.scheme !== 'file' || !document.uri.fsPath.toLowerCase().endsWith('.psd1')) return;
     const cfg = vscode.workspace.getConfiguration('openps', document.uri);
     if (!cfg.get<boolean>('diagnostics.enable', true)) {
       manifestDiags.delete(document.uri);
@@ -119,7 +120,7 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
     if (prev) clearTimeout(prev);
     validateTimers.set(key, setTimeout(() => {
       validateTimers.delete(key);
-      validateManifest(document);
+      if (!disposed) validateManifest(document);
     }, 150));
   };
 
@@ -456,12 +457,15 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('openps.diagnostics')) {
+        excludeCache.clear();
         for (const d of vscode.workspace.textDocuments) validateManifest(d);
       }
     }),
     new vscode.Disposable(() => {
+      disposed = true;
       for (const t of validateTimers.values()) clearTimeout(t);
       validateTimers.clear();
+      excludeCache.clear();
     }),
   ];
 }

@@ -3,7 +3,7 @@
  * Uses O(log N) binary search over comments and preserves `#` inside `<# ... #>`
  * examples as well as common indentation.
  */
-import type { Comment } from './ast';
+import { detachString, type Comment } from './ast';
 
 export interface HelpDoc {
   synopsis?: string;
@@ -49,6 +49,32 @@ function dedentLines(lines: string[]): string {
   return slice.map((l) => l.slice(minIndent).trimEnd()).join('\n');
 }
 
+/** Linearly trims leading and trailing `\n` characters without regex backtracking. */
+function trimNewlines(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && s.charCodeAt(start) === 10) start++;
+  while (end > start && s.charCodeAt(end - 1) === 10) end--;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
+}
+
+/** Zero-slice O(N) check that `text[start..end)` holds only whitespace and at most one `optChar`. */
+function isWhitespaceWithOptionalChar(text: string, start: number, end: number, optChar: number): boolean {
+  let seenOpt = false;
+  for (let i = start; i < end; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xa0 || ch === 0xfeff) {
+      continue;
+    }
+    if (optChar !== 0 && ch === optChar && !seenOpt) {
+      seenOpt = true;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function parseHelpComment(raw: string): HelpDoc | undefined {
   const lines = stripCommentLines(raw);
   const doc: HelpDoc = {
@@ -63,13 +89,14 @@ export function parseHelpComment(raw: string): HelpDoc | undefined {
   let foundAny = false;
 
   const flush = () => {
-    const text = section === 'EXAMPLE'
+    const rawText = section === 'EXAMPLE'
       ? dedentLines(buf)
-      : buf.join('\n').replace(/^\n+|\n+$/g, '').replace(/^[ \t]+/gm, '').trim();
+      : trimNewlines(buf.join('\n')).replace(/^[ \t]+/gm, '').trim();
+    const text = detachString(rawText);
     buf = [];
     if (!text) {
       if (section === 'PARAMETER' && paramName) {
-        doc.params.set(paramName.toLowerCase(), '');
+        doc.params.set(detachString(paramName.toLowerCase()), '');
       }
       return;
     }
@@ -81,7 +108,7 @@ export function parseHelpComment(raw: string): HelpDoc | undefined {
         doc.description = text;
         break;
       case 'PARAMETER':
-        if (paramName) doc.params.set(paramName.toLowerCase(), text);
+        if (paramName) doc.params.set(detachString(paramName.toLowerCase()), text);
         break;
       case 'EXAMPLE':
         doc.examples.push(text);
@@ -95,15 +122,15 @@ export function parseHelpComment(raw: string): HelpDoc | undefined {
       case 'NOTES':
         doc.notes = text;
         if (/^(?:deprecated|obsolete)\b/im.test(text) || /\bthis\s+(?:function|cmdlet|command|script)\s+is\s+(?:deprecated|obsolete)\b/i.test(text)) {
-          doc.deprecated = text.split(/\r?\n/).find(
+          doc.deprecated = detachString(text.split(/\r?\n/).find(
             (l) => /^(?:deprecated|obsolete)\b/i.test(l.trim()) || /\bthis\s+(?:function|cmdlet|command|script)\s+is\s+(?:deprecated|obsolete)\b/i.test(l),
-          )?.trim() ?? text;
+          )?.trim() ?? text);
         }
         break;
       case 'LINK':
         for (const l of text.split(/\r?\n/)) {
           const t = l.trim();
-          if (t) doc.links.push(t);
+          if (t) doc.links.push(detachString(t));
         }
         break;
     }
@@ -130,7 +157,7 @@ export function parseHelpComment(raw: string): HelpDoc | undefined {
       .filter((l) => l.length > 0 && !/^requires\b/i.test(l) && !/^openps-ignore/i.test(l) && !/^#?region\b/i.test(l) && !/^#?endregion\b/i.test(l))
       .join(' ');
     if (plain.length > 0 && plain.length <= 400) {
-      doc.synopsis = plain;
+      doc.synopsis = detachString(plain);
       return doc;
     }
     return undefined;
@@ -208,7 +235,7 @@ export function findHelpComment(
     const firstInBody = lowerBoundComment(comments, bodyStart);
     if (firstInBody < comments.length) {
       const c = comments[firstInBody];
-      if (c.start < bodyEnd && /^\s*\{?\s*$/.test(text.slice(bodyStart, c.start))) {
+      if (c.start < bodyEnd && isWhitespaceWithOptionalChar(text, bodyStart, c.start, 123)) {
         const candidate = c.kind === 'block' ? c : c.kind === 'line' ? collectContiguousLineRunForward(firstInBody, bodyEnd) : undefined;
         if (candidate) {
           if (HAS_SECTION_RE.test(candidate.text)) return candidate;
@@ -220,7 +247,7 @@ export function findHelpComment(
     const beforeEnd = lowerBoundComment(comments, bodyEnd) - 1;
     if (beforeEnd >= 0) {
       const c = comments[beforeEnd];
-      if (c.start >= bodyStart && c.end <= bodyEnd && /^\s*\}?\s*$/.test(text.slice(c.end, bodyEnd))) {
+      if (c.start >= bodyStart && c.end <= bodyEnd && isWhitespaceWithOptionalChar(text, c.end, bodyEnd, 125)) {
         const candidate = c.kind === 'block' ? c : c.kind === 'line' ? collectContiguousLineRunBackward(beforeEnd, bodyStart) : undefined;
         if (candidate && HAS_SECTION_RE.test(candidate.text)) return candidate;
       }
@@ -232,7 +259,7 @@ export function findHelpComment(
   let upperBound = declStart;
   while (idx >= 0 && isDirectiveComment(comments[idx])) {
     const dir = comments[idx];
-    if (dir.end > upperBound || !/^\s*$/.test(text.slice(dir.end, upperBound))) return fallbackInBody;
+    if (dir.end > upperBound || !isWhitespaceWithOptionalChar(text, dir.end, upperBound, 0)) return fallbackInBody;
     upperBound = dir.start;
     idx--;
   }

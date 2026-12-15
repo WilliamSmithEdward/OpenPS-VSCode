@@ -170,11 +170,23 @@ function stripXmlTags(s: string): string {
 export function stripClixml(text: string): string {
   if (!text || !text.includes('#< CLIXML')) return text;
   const cleaned = text.replace(/^#< CLIXML\r?\n?/gm, '');
+  const lower = cleaned.toLowerCase();
   const parts: string[] = [];
-  const re = /<S\b[^>]*>([\s\S]*?)<\/S>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(cleaned)) !== null) {
-    const decoded = m[1]
+  let pos = 0;
+  while (pos < cleaned.length) {
+    const start = lower.indexOf('<s', pos);
+    if (start < 0) break;
+    const after = lower.charCodeAt(start + 2);
+    if (after !== 62 && after !== 32 && after !== 9 && after !== 10 && after !== 13) {
+      pos = start + 2;
+      continue;
+    }
+    const openEnd = cleaned.indexOf('>', start + 2);
+    if (openEnd < 0) break;
+    const closeIdx = lower.indexOf('</s>', openEnd + 1);
+    if (closeIdx < 0) break; // No closing </s> left; exit linearly
+    const decoded = cleaned
+      .slice(openEnd + 1, closeIdx)
       .replace(/_x000D__x000A_/gi, '\n')
       .replace(/_x000A_/gi, '\n')
       .replace(/_x000D_/gi, '\r')
@@ -185,6 +197,7 @@ export function stripClixml(text: string): string {
       .replace(/&apos;/g, "'")
       .replace(/&amp;/g, '&');
     if (decoded) parts.push(decoded);
+    pos = closeIdx + 4;
   }
   return parts.length > 0 ? parts.join('').trim() : stripXmlTags(cleaned).trim();
 }

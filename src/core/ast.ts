@@ -8,6 +8,18 @@ export interface Span {
   end: number;
 }
 
+/**
+ * Detaches V8 SlicedStrings (>= 13 chars) from their parent source text so
+ * persisted index metadata never pins multi-MB file contents in the heap.
+ */
+export function detachString(s: string): string {
+  return s.length < 13 ? s : Buffer.from(s, 'utf16le').toString('utf16le');
+}
+
+export function detachOpt(s: string | undefined): string | undefined {
+  return s === undefined ? undefined : detachString(s);
+}
+
 export interface ParseError extends Span {
   message: string;
 }
