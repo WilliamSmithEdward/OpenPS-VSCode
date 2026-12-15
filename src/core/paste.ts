@@ -10,7 +10,9 @@ import type { TextEdit } from './format';
 import type { Index } from './index';
 import { parse } from './parser';
 
-const WELL_KNOWN_NAMESPACE_TYPES: Record<string, ReadonlySet<string>> = {
+const WELL_KNOWN_NAMESPACE_TYPES: Record<string, ReadonlySet<string>> = Object.assign(
+  Object.create(null) as Record<string, ReadonlySet<string>>,
+  {
   'system.collections.generic': new Set(['list', 'dictionary', 'hashset', 'queue', 'stack', 'keyvaluepair', 'ienumerable', 'icollection', 'ilist', 'idictionary', 'sorteddictionary', 'sortedlist', 'linkedlist']),
   'system.collections.concurrent': new Set(['concurrentdictionary', 'concurrentbag', 'concurrentqueue', 'concurrentstack', 'blockingcollection']),
   'system.io': new Set(['file', 'directory', 'path', 'fileinfo', 'directoryinfo', 'filestream', 'memorystream', 'streamreader', 'streamwriter', 'binaryreader', 'binarywriter', 'searchoption']),
@@ -24,7 +26,8 @@ const WELL_KNOWN_NAMESPACE_TYPES: Record<string, ReadonlySet<string>> = {
   'system.linq': new Set(['enumerable']),
   'system.threading': new Set(['cancellationtokensource', 'cancellationtoken', 'mutex', 'semaphore', 'semaphoreslim', 'interlocked', 'thread']),
   'system.threading.tasks': new Set(['task', 'parallel']),
-};
+  },
+);
 
 function normPath(p: string): string {
   return p.replace(/\\/g, '/');
@@ -76,7 +79,7 @@ function isUsingReferenced(
 ): boolean {
   if (u.usingKind === 'namespace') {
     const ns = u.target.toLowerCase();
-    const known = WELL_KNOWN_NAMESPACE_TYPES[ns];
+    const known = Object.hasOwn(WELL_KNOWN_NAMESPACE_TYPES, ns) ? WELL_KNOWN_NAMESPACE_TYPES[ns] : undefined;
     if (known) {
       for (const w of typeNames) {
         if (known.has(w)) return true;

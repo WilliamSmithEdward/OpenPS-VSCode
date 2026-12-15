@@ -124,6 +124,41 @@ export function nextExecutableLine(lines: readonly string[], afterLine: number):
   return undefined;
 }
 
+export type TextFileEncoding = 'utf8' | 'utf8-bom' | 'utf16le' | 'utf16be';
+
+/** Detects BOM-marked UTF-8 / UTF-16 LE / UTF-16 BE encodings so formatters can preserve original bytes on disk. */
+export function detectTextEncoding(buf: Uint8Array): TextFileEncoding {
+  if (buf.byteLength >= 2) {
+    if (buf[0] === 0xff && buf[1] === 0xfe) return 'utf16le';
+    if (buf[0] === 0xfe && buf[1] === 0xff) return 'utf16be';
+  }
+  if (buf.byteLength >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return 'utf8-bom';
+  }
+  return 'utf8';
+}
+
+/** Encodes `text` back to `encoding`, restoring the original BOM/endianness without duplicating an inline BOM. */
+export function encodeTextBuffer(text: string, encoding: TextFileEncoding): Buffer {
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (encoding === 'utf8-bom') {
+    return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(clean, 'utf8')]);
+  }
+  if (encoding === 'utf16le') {
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(clean, 'utf16le')]);
+  }
+  if (encoding === 'utf16be') {
+    const le = Buffer.from(clean, 'utf16le');
+    const be = Buffer.allocUnsafe(le.length);
+    for (let i = 0; i < le.length; i += 2) {
+      be[i] = le[i + 1];
+      be[i + 1] = le[i];
+    }
+    return Buffer.concat([Buffer.from([0xfe, 0xff]), be]);
+  }
+  return Buffer.from(clean, 'utf8');
+}
+
 /**
  * Decodes a UTF-8, UTF-8 BOM, UTF-16 LE BOM, or UTF-16 BE BOM file buffer into a JS string.
  * Windows PowerShell 5.1 `New-ModuleManifest` and `Out-File` commonly write UTF-16 LE `.psd1`/`.ps1` files.

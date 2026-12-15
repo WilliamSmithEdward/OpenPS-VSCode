@@ -398,7 +398,8 @@ function formatPowerShellInternal(
   if (parsed.errors.length > 0 || parsed.tooDeep) return undefined;
 
   const eol = body.includes('\r\n') ? '\r\n' : '\n';
-  const tabSize = opts.tabSize ?? 4;
+  const rawTab = opts.tabSize ?? 4;
+  const tabSize = Math.min(16, Math.max(1, Number.isFinite(rawTab) ? Math.floor(rawTab) : 4));
   const unit = opts.insertSpaces === false ? '\t' : ' '.repeat(tabSize);
   const braces: BraceStyle = opts.braces ?? 'otbs';
 
@@ -415,6 +416,11 @@ function formatPowerShellInternal(
   let workProtected = protectedOrig;
   let workStrStarts = strStartsOrig;
 
+  let hasSwitchStmt = false;
+  walk(parsed.root, (n) => {
+    if (n.kind === 'SwitchStmt') hasSwitchStmt = true;
+  });
+
   if (braces !== 'keep') {
     const { openBraceOffsets, contKeywordLines, commentLines } = collectAstBraceInfo(parsed, origStarts);
     const braced = applyBraceStyle(rawLines, origStarts, protectedOrig, openBraceOffsets, contKeywordLines, commentLines, braces);
@@ -429,11 +435,31 @@ function formatPowerShellInternal(
         const pInfo = computeProtectedLines(workStarts, midLex.tokens, midLex.comments);
         workProtected = pInfo.protectedLines;
         workStrStarts = pInfo.multilineStringStartLines;
-        if (opts.alignProperties) {
+        if (opts.alignProperties || hasSwitchStmt) {
           workDoc = parse(intermediateText, 'format.ps1');
         }
       }
     }
+  }
+
+  const ignoredBraceSpans: Array<{ start: number; end: number }> = [];
+  if (hasSwitchStmt) {
+    walk(workDoc.root, (n) => {
+      if (n.kind === 'SwitchStmt') {
+        for (const c of n.clauses) {
+          if (
+            c.condition
+            && c.condition.kind === 'LiteralExpr'
+            && c.condition.litKind === 'string'
+            && !c.condition.raw.startsWith("'")
+            && !c.condition.raw.startsWith('"')
+          ) {
+            ignoredBraceSpans.push({ start: c.condition.start, end: c.condition.end });
+          }
+        }
+      }
+    });
+    ignoredBraceSpans.sort((a, b) => a.start - b.start);
   }
 
   const hashtableEntryLines = opts.alignProperties
@@ -449,6 +475,7 @@ function formatPowerShellInternal(
     workProtected,
     workStrStarts,
     hashtableEntryLines,
+    ignoredBraceSpans,
     parsed.tokens,
     unit,
     eol,
@@ -469,6 +496,7 @@ function formatLinesIndentOnly(
   protectedLines: Set<number>,
   multilineStringStartLines: Set<number>,
   hashtableEntryLines: Set<number>,
+  ignoredBraceSpans: ReadonlyArray<{ start: number; end: number }>,
   origTokens: Token[],
   unit: string,
   eol: string,
@@ -481,11 +509,14 @@ function formatLinesIndentOnly(
   const seenNonCloseOnLine = new Uint8Array(lines.length);
   const lastTokByLine: Array<Token | undefined> = new Array(lines.length);
 
+  let igIdx = 0;
   for (const t of tokens) {
     if (t.kind === 'eof') break;
     const ln = lineOf(lineStarts, t.start);
     lastTokByLine[ln] = t;
-    if (t.kind === 'op') {
+    while (igIdx < ignoredBraceSpans.length && ignoredBraceSpans[igIdx].end <= t.start) igIdx++;
+    const inIgnoredSpan = igIdx < ignoredBraceSpans.length && t.start >= ignoredBraceSpans[igIdx].start;
+    if (t.kind === 'op' && !inIgnoredSpan) {
       if (t.text === '}' || t.text === ')') {
         lineDeltas[ln]--;
         if (!seenNonCloseOnLine[ln]) lineLeadClose[ln]++;
@@ -526,7 +557,7 @@ function formatLinesIndentOnly(
     }
     blankRun = 0;
 
-    const lineDepth = Math.max(0, depth - lineLeadClose[i]) + (prevContinued && lineLeadClose[i] === 0 ? 1 : 0);
+    const lineDepth = Math.min(64, Math.max(0, depth - lineLeadClose[i]) + (prevContinued && lineLeadClose[i] === 0 ? 1 : 0));
     if (hashtableEntryLines.has(i)) outHashtableLines.add(out.length);
     out.push(`${unit.repeat(lineDepth)}${trimmed}`);
     depth = Math.max(0, depth + lineDeltas[i]);

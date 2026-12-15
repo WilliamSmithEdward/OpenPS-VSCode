@@ -482,4 +482,30 @@ describe('PowerShell lexer and parser', () => {
     const path = pathAt(deepChain.root, 0);
     expect(path[path.length - 1]?.kind).toBe('VarExpr');
   });
+
+  it('hardens Round-3 attribute chain memoization, nested generic type args, expandable backtick EOF, and byte overflow', () => {
+    const t0 = performance.now();
+    const cases = [
+      '[a(1 2)]'.repeat(15_000),
+      '[a(])]'.repeat(15_000),
+      '$x.m[' + 'a.m['.repeat(90) + 'a' + '.b'.repeat(20_000) + '+1' + ']()'.repeat(91),
+    ];
+    for (const src of cases) {
+      const doc = parse(src);
+      expect(doc.root.kind).toBe('ScriptBlock');
+    }
+    expect(performance.now() - t0).toBeLessThan(1500);
+
+    // Unterminated expandable strings ending in backtick never emit SubExpr.end > doc.text.length
+    for (const src of ['"$(x`', '"$(""x`']) {
+      const doc = parse(src);
+      walk(doc.root, (n) => {
+        expect(n.end).toBeLessThanOrEqual(src.length);
+      });
+    }
+
+    // Byte-multiplier overflow returns 0 instead of Infinity
+    expect(parsePsNumber('1e308pb')).toBe(0);
+    expect(Number.isFinite(parsePsNumber('1e308pb'))).toBe(true);
+  });
 });

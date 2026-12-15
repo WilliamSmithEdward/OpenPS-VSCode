@@ -24,32 +24,35 @@ export interface OpenPsApi {
 }
 
 export function activate(context: vscode.ExtensionContext): OpenPsApi {
+  const push = (...items: vscode.Disposable[]) => {
+    context.subscriptions.push(...items);
+  };
   const log = vscode.window.createOutputChannel('OpenPS', { log: true });
+  push(log);
   const workspace = new Workspace(vscode.Uri.joinPath(context.extensionUri, 'stubs'), log);
-  const tools = registerTools(log);
+  push(workspace);
+  const tools = registerTools(log, workspace);
+  push(...tools.disposables);
   const todos = registerTodos(workspace);
+  push(...todos.disposables);
   const profiler = registerProfiler();
+  push(...profiler.disposables);
   const testing = registerTesting(workspace);
+  push(...testing.disposables);
   const paste = registerPaste(workspace);
+  push(...paste.disposables);
   const settings = registerSettingsPage();
+  push(...settings.disposables);
 
-  context.subscriptions.push(
+  push(
     ...registerProviders(workspace, tools),
-    ...tools.disposables,
-    ...todos.disposables,
     ...registerLaunchpad(workspace, log),
     ...registerModuleExplorer(workspace),
     ...registerManifestProviders(workspace),
     ...registerDebugger(workspace),
-    ...profiler.disposables,
-    ...testing.disposables,
-    ...paste.disposables,
-    ...settings.disposables,
     ...registerMove(workspace),
     vscode.commands.registerCommand('openps.reindex', () => workspace.scan()),
     vscode.commands.registerCommand('openps.showLog', () => log.show()),
-    workspace,
-    log,
   );
 
   void workspace.scan().catch(() => undefined);

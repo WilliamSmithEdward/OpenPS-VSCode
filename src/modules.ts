@@ -4,10 +4,11 @@
  * Exported Functions with exact line navigation, and clean directory trees),
  * plus standalone workspace scripts. Refreshes only on structural index changes.
  */
-import { readdir, realpath, stat } from 'node:fs/promises';
+import { readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { ManifestInfo } from './core/manifest';
+import { isUncPath } from './launchpad';
 import { isUnderDir, type Workspace } from './workspace';
 
 const HIDDEN_DIRS = new Set(['.git', 'node_modules', 'out', 'output', 'dist', 'TestResults', '.vscode-test']);
@@ -64,8 +65,9 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
     return resolved && !resolved.isStub ? resolved : candidates[0];
   };
 
-  const openSymCmd = vscode.commands.registerCommand('openps.openExportedFunction', async (name: string, moduleDir?: string) => {
-    const sym = findExportedSym(name, moduleDir);
+  const openSymCmd = vscode.commands.registerCommand('openps.openExportedFunction', async (name: unknown, moduleDir?: unknown) => {
+    if (typeof name !== 'string' || !name) return;
+    const sym = findExportedSym(name, typeof moduleDir === 'string' ? moduleDir : undefined);
     if (!sym) return;
     const loc = workspace.locationOfSym(sym);
     await vscode.window.showTextDocument(loc.uri, { selection: loc.range });
@@ -165,13 +167,16 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
         const moduleDirs = new Set<string>();
         for (const m of manifests) {
           const dir = dirname(vscode.Uri.parse(m.uri).fsPath);
-          moduleDirs.add(dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase());
+          moduleDirs.add(pathKey(dir));
           out.push({ kind: 'module', manifest: m, dir, manifestUri: m.uri });
         }
-        // Only show workspace script roots that contain at least one PowerShell file so empty workspaces display viewsWelcome
+        // Only show unique file: workspace script roots that contain at least one PowerShell file
+        const seenRoots = new Set<string>();
         for (const wf of vscode.workspace.workspaceFolders ?? []) {
-          const wfKey = wf.uri.fsPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-          if (moduleDirs.has(wfKey)) continue;
+          if (wf.uri.scheme !== 'file') continue;
+          const wfKey = pathKey(wf.uri.fsPath);
+          if (moduleDirs.has(wfKey) || seenRoots.has(wfKey)) continue;
+          seenRoots.add(wfKey);
           let hasPsFile = false;
           for (const [fUri, info] of workspace.index.files) {
             if (info.isStub) continue;
@@ -226,8 +231,10 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
       for (const m of workspace.index.manifests.values()) {
         moduleDirs.add(pathKey(dirname(vscode.Uri.parse(m.uri).fsPath)));
       }
+      if (isUncPath(dirPath)) return out;
       try {
         const canonDir = await realpath(dirPath).catch(() => dirPath);
+        if (isUncPath(canonDir)) return out;
         const curAncestors = new Set<string>(node.kind === 'folder' ? node.ancestors : []);
         curAncestors.add(pathKey(dirPath));
         curAncestors.add(pathKey(canonDir));
@@ -241,24 +248,26 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
           if (dirs.length >= MAX_DIR_ENTRIES && files.length >= MAX_DIR_ENTRIES) break;
           if (e.name.startsWith('.') || HIDDEN_DIRS.has(e.name)) continue;
           const full = join(dirPath, e.name);
-          if (isExcluded(full)) continue;
           let isDir = e.isDirectory();
           let isFile = e.isFile();
           if (e.isSymbolicLink()) {
             if (symlinkStats >= MAX_SYMLINK_STATS) continue;
             symlinkStats++;
             try {
+              const linkTarget = await readlink(full);
+              if (isUncPath(linkTarget)) continue;
               const st = await stat(full);
               isDir = st.isDirectory();
               isFile = st.isFile();
               if (isDir) {
                 const targetCanon = await realpath(full);
-                if (curAncestors.has(pathKey(targetCanon))) continue;
+                if (isUncPath(targetCanon) || curAncestors.has(pathKey(targetCanon))) continue;
               }
             } catch {
               continue;
             }
           }
+          if (isExcluded(full, isDir)) continue;
           if (isDir) {
             if (dirs.length < MAX_DIR_ENTRIES && !moduleDirs.has(pathKey(full)) && !curAncestors.has(pathKey(full))) {
               dirs.push({ name: e.name, path: full });

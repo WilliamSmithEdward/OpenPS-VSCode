@@ -26,22 +26,38 @@ export interface ExternalDiagnostic {
   corrections?: ExternalCorrection[];
 }
 
-function mapPssaSeverity(raw: unknown): 'error' | 'warning' | 'information' {
-  if (typeof raw === 'number') {
-    if (raw >= 2) return 'error';
-    if (raw === 1) return 'warning';
-    return 'information';
-  }
-  const s = String(raw ?? '').toLowerCase();
-  if (s === 'error' || s === 'parseerror') return 'error';
-  if (s === 'warning') return 'warning';
-  return 'information';
-}
-
 function safeStr(v: unknown, fallback = ''): string {
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   return fallback;
+}
+
+function safeFiniteNum(v: unknown, fallback: number): number {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function safePosInt(v: unknown, fallback: number): number {
+  const n = Math.floor(safeFiniteNum(v, fallback));
+  return n >= 1 ? n : fallback;
+}
+
+function mapPssaSeverity(raw: unknown): 'error' | 'warning' | 'information' {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw >= 2) return 'error';
+    if (raw === 1) return 'warning';
+    return 'information';
+  }
+  const s = safeStr(raw).toLowerCase();
+  if (s === 'error' || s === 'parseerror') return 'error';
+  if (s === 'warning') return 'warning';
+  return 'information';
 }
 
 /** Parses `Invoke-ScriptAnalyzer ... | ConvertTo-Json -Depth 4` output. */
@@ -63,10 +79,10 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
     const message = safeStr(r.Message).trim();
     if (!message) continue;
     const ext = r.Extent && typeof r.Extent === 'object' ? (r.Extent as Record<string, unknown>) : undefined;
-    const startLine = Math.max(0, (Number(ext?.StartLineNumber ?? r.Line ?? 1) || 1) - 1);
-    const startCol = Math.max(0, (Number(ext?.StartColumnNumber ?? r.Column ?? 1) || 1) - 1);
-    const endLine = Math.max(startLine, (Number(ext?.EndLineNumber ?? startLine + 1) || startLine + 1) - 1);
-    const rawEndCol = Math.max(0, (Number(ext?.EndColumnNumber ?? startCol + 1) || startCol + 1) - 1);
+    const startLine = Math.max(0, safePosInt(ext?.StartLineNumber ?? r.Line, 1) - 1);
+    const startCol = Math.max(0, safePosInt(ext?.StartColumnNumber ?? r.Column, 1) - 1);
+    const endLine = Math.max(startLine, safePosInt(ext?.EndLineNumber, startLine + 1) - 1);
+    const rawEndCol = Math.max(0, safePosInt(ext?.EndColumnNumber, startCol + 1) - 1);
     const endCol = endLine === startLine ? Math.max(startCol, rawEndCol) : rawEndCol;
 
     const rawCorrections = Array.isArray(r.SuggestedCorrections)
@@ -79,10 +95,10 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
     for (const c of rawCorrections) {
       if (!c || typeof c !== 'object') continue;
       const cr = c as Record<string, unknown>;
-      const cStartLine = Math.max(0, (Number(cr.StartLineNumber ?? startLine + 1) || startLine + 1) - 1);
-      const cStartCol = Math.max(0, (Number(cr.StartColumnNumber ?? startCol + 1) || startCol + 1) - 1);
-      const cEndLine = Math.max(cStartLine, (Number(cr.EndLineNumber ?? endLine + 1) || endLine + 1) - 1);
-      const cRawEndCol = Math.max(0, (Number(cr.EndColumnNumber ?? endCol + 1) || endCol + 1) - 1);
+      const cStartLine = Math.max(0, safePosInt(cr.StartLineNumber, startLine + 1) - 1);
+      const cStartCol = Math.max(0, safePosInt(cr.StartColumnNumber, startCol + 1) - 1);
+      const cEndLine = Math.max(cStartLine, safePosInt(cr.EndLineNumber, endLine + 1) - 1);
+      const cRawEndCol = Math.max(0, safePosInt(cr.EndColumnNumber, endCol + 1) - 1);
       const cEndCol = cEndLine === cStartLine ? Math.max(cStartCol, cRawEndCol) : cRawEndCol;
       corrections.push({
         startLine: cStartLine,

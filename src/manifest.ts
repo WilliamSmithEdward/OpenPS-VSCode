@@ -204,10 +204,13 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       if (manifest) {
         const req = manifest.requiredModules.find((r) => offset >= r.offset && offset <= r.endOffset);
         if (req) {
-          const verStr = req.requiredVersion ?? req.version ?? 'latest';
+          const safeCode = (s: string) => s.replace(/[`\r\n]/g, '');
+          const safeName = safeCode(req.name);
+          const safeVer = safeCode(req.requiredVersion ?? req.version ?? 'latest');
+          const gallerySlug = encodeURIComponent(req.name).replace(/\(/g, '%28').replace(/\)/g, '%29');
           const md = new vscode.MarkdownString(
-            `**PowerShell Module:** \`${req.name}\` (${verStr})\n\n`
-            + `[View on PowerShell Gallery](https://www.powershellgallery.com/packages/${encodeURIComponent(req.name)})`,
+            `**PowerShell Module:** \`${safeName}\` (\`${safeVer}\`)\n\n`
+            + `[View on PowerShell Gallery](https://www.powershellgallery.com/packages/${gallerySlug})`,
           );
           md.isTrusted = false;
           return new vscode.Hover(md, workspace.rangeOf(open, { start: req.offset, end: req.endOffset }));
@@ -219,8 +222,9 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       for (const entry of ht.entries) {
         if (offset < entry.start || offset > entry.end) continue;
         if (entry.key.toLowerCase() === 'powershellversion' && manifest?.powerShellVersion) {
+          const safePsVer = manifest.powerShellVersion.replace(/[`\r\n]/g, '');
           const md = new vscode.MarkdownString(
-            `**PowerShell Compatibility:** Requires PowerShell \`${manifest.powerShellVersion}\` or later.\n\n`
+            `**PowerShell Compatibility:** Requires PowerShell \`${safePsVer}\` or later.\n\n`
             + `OpenPS automatically enforces syntax checks for this minimum version.`,
           );
           md.isTrusted = false;
@@ -326,22 +330,57 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       if (resource instanceof vscode.Uri) {
         uri = resource;
       } else if (resource && typeof resource === 'object') {
-        if (resource.manifestUri) uri = vscode.Uri.parse(resource.manifestUri);
-        else if (resource.path) uri = vscode.Uri.file(resource.path);
-        else if (resource.dir) uri = vscode.Uri.file(resource.dir);
+        if (typeof resource.manifestUri === 'string' && resource.manifestUri) {
+          try { uri = vscode.Uri.parse(resource.manifestUri, true); } catch { /* ignore */ }
+        } else if (typeof resource.path === 'string' && resource.path) {
+          uri = vscode.Uri.file(resource.path);
+        } else if (typeof resource.dir === 'string' && resource.dir) {
+          uri = vscode.Uri.file(resource.dir);
+        }
       }
       if (!uri) uri = psFileOf() ?? activeFolder()?.uri;
-      if (!uri) return;
+      if (!uri || uri.scheme !== 'file' || isUncPath(uri.fsPath)) return;
 
       workspace.flush();
       const fsPath = uri.fsPath;
-      const isPsd1 = fsPath.toLowerCase().endsWith('.psd1');
-      const isPsm1 = fsPath.toLowerCase().endsWith('.psm1');
-      // When invoked on a .ps1 inside a module subfolder (e.g. Public/Get-Foo.ps1), target the owning module's manifest
-      const owningManifest = !isPsd1 ? workspace.manifestFor(uri) : undefined;
-      const targetFsPath = owningManifest ? vscode.Uri.parse(owningManifest.uri).fsPath : fsPath;
+      const lowerFs = fsPath.toLowerCase();
+      const isPsd1 = lowerFs.endsWith('.psd1');
+      const isPsm1 = lowerFs.endsWith('.psm1');
+      const isPs1 = lowerFs.endsWith('.ps1');
+      const targetStat = await stat(fsPath).catch(() => undefined);
+      const isDirTarget = Boolean(targetStat?.isDirectory());
+
+      let dir: string;
+      let targetFsPath: string;
+      if (isDirTarget) {
+        // When invoked on a folder, match a manifest directly inside that folder rather than hijacking a parent folder's manifest
+        const normDir = resolve(fsPath).toLowerCase();
+        let directManifestPath: string | undefined;
+        for (const m of workspace.index.manifests.values()) {
+          try {
+            const mp = vscode.Uri.parse(m.uri).fsPath;
+            if (resolve(dirname(mp)).toLowerCase() === normDir) {
+              directManifestPath = mp;
+              break;
+            }
+          } catch { /* ignore */ }
+        }
+        dir = fsPath;
+        targetFsPath = directManifestPath ?? fsPath;
+      } else if (isPsd1) {
+        dir = dirname(fsPath);
+        targetFsPath = fsPath;
+      } else if (isPsm1 || isPs1) {
+        // When invoked on a .ps1/.psm1 inside a module subfolder (e.g. Public/Get-Foo.ps1), target the owning module's manifest
+        const owningManifest = workspace.manifestFor(uri);
+        targetFsPath = owningManifest ? vscode.Uri.parse(owningManifest.uri).fsPath : fsPath;
+        dir = dirname(targetFsPath);
+      } else {
+        // Non-PowerShell file (e.g. README.md): target its containing directory
+        dir = dirname(fsPath);
+        targetFsPath = dir;
+      }
       const targetIsPsd1 = targetFsPath.toLowerCase().endsWith('.psd1');
-      const dir = targetIsPsd1 || isPsm1 || targetFsPath.toLowerCase().endsWith('.ps1') ? dirname(targetFsPath) : targetFsPath;
       const stem = targetIsPsd1 || isPsm1 ? basename(targetFsPath).replace(/\.ps[dm]1$/i, '') : basename(dir);
       const psd1Path = targetIsPsd1 ? targetFsPath : join(dir, `${stem}.psd1`);
       const psm1Name = `${stem}.psm1`;
@@ -408,7 +447,10 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
         await writeFile(psd1Path, content, { encoding: 'utf8', flag: 'wx' });
         created = true;
       } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+          void vscode.window.showErrorMessage(vscode.l10n.t('Could not create {0}: {1}', basename(psd1Path), String(err)));
+          return;
+        }
       }
       if (created) {
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(psd1Path));
@@ -431,19 +473,23 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       if (entry) {
         we.replace(doc.uri, workspace.rangeOf(open, entry.value), exportList);
       } else {
-        const insertOffset = Math.max(ht.start + 1, ht.end - 1);
+        const docText = doc.getText();
+        const hasClosingBrace = ht.end > ht.start && docText.charCodeAt(ht.end - 1) === 125;
+        const insertOffset = hasClosingBrace ? Math.max(ht.start + 1, ht.end - 1) : ht.end;
         const pos = doc.positionAt(insertOffset);
-        const needsNewline = insertOffset > 0 && doc.getText().charCodeAt(insertOffset - 1) !== 10;
+        const needsNewline = insertOffset > 0 && docText.charCodeAt(insertOffset - 1) !== 10;
         we.insert(doc.uri, pos, `${needsNewline ? '\n' : ''}    FunctionsToExport = ${exportList}\n`);
       }
       if (aliasEntry && sortedAliases.length > 0) {
         we.replace(doc.uri, workspace.rangeOf(open, aliasEntry.value), aliasList);
       }
-      await vscode.workspace.applyEdit(we);
+      const applied = await vscode.workspace.applyEdit(we);
       await vscode.window.showTextDocument(doc);
-      void vscode.window.showInformationMessage(
-        vscode.l10n.t('Updated FunctionsToExport with {0} function(s).', sortedFns.length),
-      );
+      if (applied) {
+        void vscode.window.showInformationMessage(
+          vscode.l10n.t('Updated FunctionsToExport with {0} function(s).', sortedFns.length),
+        );
+      }
     },
   );
 

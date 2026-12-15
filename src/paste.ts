@@ -6,6 +6,7 @@
  */
 import * as vscode from 'vscode';
 import { pasteUsingEdits } from './core/paste';
+import { isUncPath } from './launchpad';
 import type { Workspace } from './workspace';
 
 const MIME = 'application/vnd.openps.source';
@@ -95,10 +96,21 @@ export function registerPaste(workspace: Workspace): PasteController {
         const meta = { uri: rec.uri, text: rec.text };
         const normEol = (s: string) => s.replace(/\r\n/g, '\n');
         if (meta.uri === document.uri.toString() || normEol(meta.text) !== normEol(plain)) return undefined;
+        // Validate clipboard MIME URI strictly: block malformed URIs, UNC shares, and unindexed external paths
+        let fromUri: vscode.Uri;
+        try {
+          fromUri = vscode.Uri.parse(meta.uri, true);
+        } catch {
+          return undefined;
+        }
+        if (fromUri.scheme !== 'file' && fromUri.scheme !== 'untitled') return undefined;
+        if (fromUri.scheme === 'file' && isUncPath(fromUri.fsPath)) return undefined;
+        const isKnownSource = workspace.index.files.has(meta.uri)
+          || vscode.workspace.textDocuments.some((d) => d.uri.toString() === meta.uri);
+        if (!isKnownSource) return undefined;
         const fromDoc = await workspace.getDocByUri(meta.uri);
         if (!fromDoc || token.isCancellationRequested) return undefined;
         const toDoc = workspace.doc(document);
-        const fromUri = vscode.Uri.parse(meta.uri);
         const edits = pasteUsingEdits(
           fromDoc.doc,
           plain,
@@ -110,8 +122,9 @@ export function registerPaste(workspace: Workspace): PasteController {
         if (edits.length === 0) return undefined;
 
         const mapped = edits.map((e) => ({ range: workspace.rangeOf(toDoc, e), newText: e.newText }));
-        // If pasting at an empty single cursor right at the insertion point (e.g., 0:0 in an empty file),
-        // fold the `using` block into insertText so it never collides with `additionalEdit`.
+        // If pasting at an empty single cursor right at the insertion point (e.g., 0:0 in an empty file or
+        // end of a `using`/shebang line), fold the `using` block into insertText with a line separator so it
+        // never collides with `additionalEdit` or concatenates onto the inserted `using` line.
         if (
           mapped.length === 1
           && ranges.length === 1
@@ -119,7 +132,10 @@ export function registerPaste(workspace: Workspace): PasteController {
           && mapped[0].range.isEmpty
           && mapped[0].range.start.isEqual(ranges[0].start)
         ) {
-          return [new PasteEditCtor(mapped[0].newText + plain, vscode.l10n.t('Paste with using statements'), pasteKind)];
+          const eol = toDoc.doc.text.includes('\r\n') ? '\r\n' : '\n';
+          const inserted = mapped[0].newText;
+          const sep = inserted.endsWith('\n') || inserted.endsWith('; ') ? '' : eol;
+          return [new PasteEditCtor(inserted + sep + plain, vscode.l10n.t('Paste with using statements'), pasteKind)];
         }
         // Drop any additionalEdit that overlaps or touches a non-empty paste range (e.g., Ctrl+A, Ctrl+V)
         // or collides with a multi-cursor insertion point so VS Code never throws overlapping-range errors.

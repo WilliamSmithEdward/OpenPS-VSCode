@@ -6,7 +6,7 @@
  */
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { constants as fsConstants, rmSync } from 'node:fs';
 import { access, open as fsOpen, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
@@ -134,18 +134,72 @@ export function readStringArraySetting(
   return raw.filter((x): x is string => typeof x === 'string');
 }
 
-/** Reads a file through a single FileHandle with an explicit byte cap and BOM/UTF-16 decoding. */
-export async function readBoundedFileText(filePath: string, maxBytes: number): Promise<string | undefined> {
-  const fh = await fsOpen(filePath, 'r');
+/** Validates a string VS Code setting at runtime so malformed JSON settings never throw TypeError. */
+export function readStringSetting(
+  cfg: vscode.WorkspaceConfiguration,
+  key: string,
+  fallback = '',
+): string {
+  const raw = cfg.get<unknown>(key);
+  return typeof raw === 'string' ? raw.trim() : fallback;
+}
+
+export type BoundedFileResult =
+  | { status: 'ok'; buf: Buffer; mtimeMs: number; size: number }
+  | { status: 'tooLarge' }
+  | { status: 'notFile' }
+  | { status: 'unchanged' };
+
+/**
+ * Opens `filePath` once (`O_NONBLOCK` on POSIX), rejects UNC paths and non-regular files
+ * (FIFOs, character devices such as `/dev/zero`, directories), and reads at most `maxBytes`
+ * bytes in bounded chunks so growing files or infinite devices cannot OOM or stall libuv.
+ */
+export async function readBoundedFileBuffer(
+  filePath: string,
+  maxBytes: number,
+  skipIfMatch?: { mtimeMs: number; size: number },
+): Promise<BoundedFileResult> {
+  if (isUncPath(filePath)) return { status: 'notFile' };
+  const flags = process.platform !== 'win32'
+    ? fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+    : fsConstants.O_RDONLY;
+  const fh = await fsOpen(filePath, flags);
   try {
     const st = await fh.stat();
-    if (st.size > maxBytes) return undefined;
-    const buf = await fh.readFile();
-    if (buf.byteLength > maxBytes) return undefined;
-    return decodeTextBuffer(buf);
+    if (!st.isFile()) return { status: 'notFile' };
+    if (st.size > maxBytes) return { status: 'tooLarge' };
+    if (skipIfMatch && skipIfMatch.mtimeMs === st.mtimeMs && skipIfMatch.size === st.size) {
+      return { status: 'unchanged' };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, Math.max(1024, Math.min(st.size || 4096, maxBytes)));
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const remaining = maxBytes - total + 1;
+      const toRead = Math.min(scratch.length, remaining);
+      const { bytesRead } = await fh.read(scratch, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) return { status: 'tooLarge' };
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const buf = chunks.length === 0
+      ? Buffer.alloc(0)
+      : chunks.length === 1
+        ? chunks[0]
+        : Buffer.concat(chunks, total);
+    return { status: 'ok', buf, mtimeMs: st.mtimeMs, size: st.size };
   } finally {
-    await fh.close();
+    await fh.close().catch(() => undefined);
   }
+}
+
+/** Reads a regular file through a single FileHandle with an explicit byte cap and BOM/UTF-16 decoding. */
+export async function readBoundedFileText(filePath: string, maxBytes: number): Promise<string | undefined> {
+  const res = await readBoundedFileBuffer(filePath, maxBytes);
+  return res.status === 'ok' ? decodeTextBuffer(res.buf) : undefined;
 }
 
 /** Removes a temporary directory asynchronously with Windows EBUSY/EPERM retries. */
@@ -160,10 +214,17 @@ export function killProcessTree(proc: ChildProcess): void {
   const pid = proc.pid;
   if (process.platform === 'win32') {
     if (typeof pid === 'number' && pid > 0) {
+      // Run System32 taskkill /T FIRST while parent PID is alive so descendants are walked; fall back to proc.kill() after
+      const taskkillExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
       try {
-        const killer = execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, timeout: 3000 }, () => {});
+        const killer = execFile(taskkillExe, ['/T', '/F', '/PID', String(pid)], { windowsHide: true, timeout: 3000 }, () => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try { proc.kill(); } catch { /* ignore */ }
+          }
+        });
         killer.unref();
-      } catch { /* ignore */ }
+        return;
+      } catch { /* fall through to direct kill */ }
     }
     try { proc.kill(); } catch { /* ignore */ }
     return;
@@ -228,35 +289,54 @@ export function removeTempDirSync(dir: string): void {
 /** Safely probes `pwsh --version` (pure CLI flag; never executes any PS script). */
 function probePwshVersion(executable: string): Promise<{ version: string; isPreview: boolean } | undefined> {
   return new Promise((resolve) => {
-    const child = execFile(executable, ['--version'], { timeout: 3000, windowsHide: true }, (err, stdout, stderr) => {
-      activeProbeProcs.delete(child);
-      if (err) {
-        resolve(undefined);
-        return;
-      }
-      resolve(parsePwshVersionOutput(`${stdout}\n${stderr}`));
-    });
-    activeProbeProcs.add(child);
+    try {
+      const child = execFile(executable, ['--version'], { timeout: 3000, windowsHide: true }, (err, stdout, stderr) => {
+        activeProbeProcs.delete(child);
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        resolve(parsePwshVersionOutput(`${stdout}\n${stderr}`));
+      });
+      activeProbeProcs.add(child);
+    } catch {
+      resolve(undefined);
+    }
   });
 }
 
 let cachedRuntimes: PsRuntimeInfo[] | undefined;
 let runtimeCacheGen = 0;
 let inFlightDiscovery: Promise<PsRuntimeInfo[]> | undefined;
+const customRuntimeCache = new Map<string, PsRuntimeInfo>();
 
 export function invalidateRuntimeCache(): void {
   cachedRuntimes = undefined;
   runtimeCacheGen++;
   inFlightDiscovery = undefined;
+  customRuntimeCache.clear();
 }
 
 async function pathAccessible(p: string): Promise<boolean> {
+  if (isUncPath(p)) return false;
   try {
-    await access(p);
+    const st = await stat(p);
+    if (!st.isFile()) return false;
+    if (process.platform !== 'win32') {
+      await access(p, fsConstants.X_OK);
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function readConfiguredExecutable(cfg: vscode.WorkspaceConfiguration): string {
+  const raw = vscode.workspace.isTrusted
+    ? cfg.get<unknown>('powershell.executable')
+    : cfg.inspect<unknown>('powershell.executable')?.globalValue;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed && (vscode.workspace.isTrusted || isAbsolute(trimmed)) ? trimmed : '';
 }
 
 /** Discovers all installed PowerShell runtimes (7+, Preview, Windows PowerShell 5.1) asynchronously without blocking the event loop. */
@@ -264,6 +344,10 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
   if (cachedRuntimes && !forceRefresh) return cachedRuntimes;
   if (inFlightDiscovery && !forceRefresh) return inFlightDiscovery;
 
+  if (forceRefresh) {
+    runtimeCacheGen++;
+    customRuntimeCache.clear();
+  }
   const gen = runtimeCacheGen;
   const run = (async (): Promise<PsRuntimeInfo[]> => {
     const rawPaths: string[] = [];
@@ -277,10 +361,7 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
       rawPaths.push(trimmed);
     };
 
-    const configuredRaw = vscode.workspace.isTrusted
-      ? vscode.workspace.getConfiguration('openps').get<string>('powershell.executable', '').trim()
-      : (vscode.workspace.getConfiguration('openps').inspect<string>('powershell.executable')?.globalValue?.trim() ?? '');
-    const configured = configuredRaw && (vscode.workspace.isTrusted || isAbsolute(configuredRaw)) ? configuredRaw : '';
+    const configured = readConfiguredExecutable(vscode.workspace.getConfiguration('openps'));
     if (configured) enqueuePath(configured);
 
     for (const p of wellKnownRuntimePaths(process.platform, process.env)) {
@@ -384,14 +465,15 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
 /** Returns the active PowerShell executable path (respecting Workspace Trust and per-folder settings). */
 export async function resolvePowerShellExecutable(scope?: vscode.Uri, forceRefresh = false): Promise<PsRuntimeInfo | undefined> {
   const cfg = vscode.workspace.getConfiguration('openps', scope);
-  const configuredRaw = vscode.workspace.isTrusted
-    ? cfg.get<string>('powershell.executable', '').trim()
-    : (cfg.inspect<string>('powershell.executable')?.globalValue?.trim() ?? '');
-  const configured = configuredRaw && (vscode.workspace.isTrusted || isAbsolute(configuredRaw)) ? configuredRaw : '';
+  const configured = readConfiguredExecutable(cfg);
   const all = await discoverRuntimes(forceRefresh);
   if (configured) {
-    const exact = all.find((r) => r.executable.toLowerCase() === configured.toLowerCase());
+    const cfgKey = configured.toLowerCase();
+    const exact = all.find((r) => r.executable.toLowerCase() === cfgKey);
     if (exact) return exact;
+    const gen = runtimeCacheGen;
+    const cachedCustom = !forceRefresh ? customRuntimeCache.get(cfgKey) : undefined;
+    if (cachedCustom) return cachedCustom;
     const cls = classifyRuntimePath(configured);
     let version = cls.version;
     let isPreview = cls.isPreview;
@@ -403,7 +485,15 @@ export async function resolvePowerShellExecutable(scope?: vscode.Uri, forceRefre
       }
     }
     const label = formatRuntimeLabel({ edition: cls.edition, version, arch: cls.arch, isPreview });
-    return { id: configured.toLowerCase(), ...cls, version, isPreview, label };
+    const info: PsRuntimeInfo = { id: cfgKey, ...cls, version, isPreview, label };
+    if (runtimeCacheGen === gen) {
+      if (customRuntimeCache.size >= 32) {
+        const oldest = customRuntimeCache.keys().next().value;
+        if (oldest !== undefined) customRuntimeCache.delete(oldest);
+      }
+      customRuntimeCache.set(cfgKey, info);
+    }
+    return info;
   }
   const preferred = cfg.get<'auto' | 'Core' | 'Desktop'>('powershell.edition', 'auto');
   return sortRuntimes(all, preferred)[0];
@@ -531,14 +621,18 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   /** Probes installed runtimes once and updates cached runtime state + UI (ticket-guarded against races). */
   const probeAndRefreshRuntime = async (forceRefresh = false): Promise<void> => {
     const ticket = ++probeTicket;
-    const all = await discoverRuntimes(forceRefresh);
-    const resolved = await resolvePowerShellExecutable(activeFolder()?.uri, false);
-    if (disposed || ticket !== probeTicket) return;
-    detectedCount = all.length;
-    activeRuntime = resolved;
-    workspace.setDetectedRuntimeVersion(activeRuntime?.version);
-    void vscode.commands.executeCommand('setContext', 'openps.pwshFound', Boolean(activeRuntime));
-    renderStatus();
+    try {
+      const all = await discoverRuntimes(forceRefresh);
+      const resolved = await resolvePowerShellExecutable(activeFolder()?.uri, false);
+      if (disposed || ticket !== probeTicket) return;
+      detectedCount = all.length;
+      activeRuntime = resolved;
+      workspace.setDetectedRuntimeVersion(activeRuntime?.version);
+      void vscode.commands.executeCommand('setContext', 'openps.pwshFound', Boolean(activeRuntime));
+      renderStatus();
+    } catch {
+      if (!disposed && ticket === probeTicket) renderStatus();
+    }
   };
 
   void probeAndRefreshRuntime(false);
@@ -1444,6 +1538,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     new vscode.Disposable(() => {
       disposed = true;
       probeTicket++;
+      invalidateRuntimeCache();
       for (const cancel of [...pendingConsoleWaits]) cancel();
       pendingConsoleWaits.clear();
       for (const p of activeProbeProcs) killProcessTree(p);

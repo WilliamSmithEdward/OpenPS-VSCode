@@ -86,18 +86,24 @@ function rewriteUsingTarget(raw: string, start: number, nextRel: string): TextEd
  * Rewrites references inside `doc` (at `docFsPath`) that point to `oldTargetFsPath`
  * so they point to `newTargetFsPath`.
  */
+function pathCmpKey(p: string, caseSensitive: boolean): string {
+  const norm = normPath(p);
+  return caseSensitive ? norm : norm.toLowerCase();
+}
+
 export function moveReferenceEdits(
   doc: ScriptDoc,
   docFsPath: string,
   oldTargetFsPath: string,
   newTargetFsPath: string,
+  caseSensitive = process.platform === 'linux',
 ): TextEdit[] {
   const edits: TextEdit[] = [];
-  const oldNorm = normPath(oldTargetFsPath).toLowerCase();
+  const oldNorm = pathCmpKey(oldTargetFsPath, caseSensitive);
 
   for (const u of doc.root.usings) {
     if (u.usingKind !== 'module' || !isRelativeTarget(u.target)) continue;
-    const resolved = resolveRel(docFsPath, u.target).toLowerCase();
+    const resolved = pathCmpKey(resolveRel(docFsPath, u.target), caseSensitive);
     if (resolved === oldNorm) {
       const nextRel = makeRel(docFsPath, newTargetFsPath);
       if (!nextRel) continue;
@@ -109,7 +115,7 @@ export function moveReferenceEdits(
 
   walk(doc.root, (n) => {
     if (n.kind === 'CommandExpr' && n.invocationOp === '.' && n.name && isRelativeTarget(n.name)) {
-      const resolved = resolveRel(docFsPath, n.name).toLowerCase();
+      const resolved = pathCmpKey(resolveRel(docFsPath, n.name), caseSensitive);
       if (resolved === oldNorm) {
         const rootStyle = detectScriptRootStyle(n.name);
         const nextRel = makeRel(docFsPath, newTargetFsPath, rootStyle);
@@ -136,9 +142,10 @@ export function movedFileOutgoingEdits(
   oldDocFsPath: string,
   newDocFsPath: string,
   remapTarget?: (resolvedOldPath: string) => string,
+  caseSensitive = process.platform === 'linux',
 ): TextEdit[] {
-  const oldDir = normPath(dirname(oldDocFsPath)).toLowerCase();
-  const newDir = normPath(dirname(newDocFsPath)).toLowerCase();
+  const oldDir = pathCmpKey(dirname(oldDocFsPath), caseSensitive);
+  const newDir = pathCmpKey(dirname(newDocFsPath), caseSensitive);
   if (oldDir === newDir && !remapTarget) return [];
 
   const edits: TextEdit[] = [];
@@ -147,7 +154,7 @@ export function movedFileOutgoingEdits(
     if (u.usingKind !== 'module' || !isRelativeTarget(u.target)) continue;
     const origTarget = resolveRel(oldDocFsPath, u.target);
     const finalTarget = remapTarget ? remapTarget(origTarget) : origTarget;
-    if (oldDir === newDir && finalTarget.toLowerCase() === origTarget.toLowerCase()) continue;
+    if (oldDir === newDir && pathCmpKey(finalTarget, caseSensitive) === pathCmpKey(origTarget, caseSensitive)) continue;
     const nextRel = makeRel(newDocFsPath, finalTarget);
     if (!nextRel || normPath(u.target) === nextRel) continue;
     const raw = doc.text.slice(u.targetSpan.start, u.targetSpan.end);

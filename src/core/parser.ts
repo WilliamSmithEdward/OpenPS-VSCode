@@ -159,17 +159,17 @@ export function parsePsNumber(raw: string): number {
   if (/^0x/i.test(s)) {
     // Do NOT strip 'd' from hex literals (0x0D is 13!)
     s = s.replace(/(?:ul|us|uy|l|u|n|y|s)$/i, '');
-    const v = Number.parseInt(s.slice(2), 16);
-    return Number.isFinite(v) ? v * mult : 0;
+    const prod = Number.parseInt(s.slice(2), 16) * mult;
+    return Number.isFinite(prod) ? prod : 0;
   }
   if (/^0b/i.test(s)) {
     s = s.replace(/(?:ul|us|uy|l|u|n|y|s)$/i, '');
-    const v = Number.parseInt(s.slice(2), 2);
-    return Number.isFinite(v) ? v * mult : 0;
+    const prod = Number.parseInt(s.slice(2), 2) * mult;
+    return Number.isFinite(prod) ? prod : 0;
   }
   s = s.replace(/(?:ul|us|uy|l|u|d|n|y|s)$/i, '');
-  const v = Number(s);
-  return Number.isFinite(v) ? v * mult : 0;
+  const prod = Number(s) * mult;
+  return Number.isFinite(prod) ? prod : 0;
 }
 
 export function parseVarToken(tok: Token): VarExpr {
@@ -295,6 +295,8 @@ class Parser {
   private matchingParen: Int32Array | undefined;
   private matchingBracket: Int32Array | undefined;
   private lineBreakPrefix: Int32Array | undefined;
+  private attrChainEnd: Map<number, number> | undefined;
+  private nonTypeTokenPrefix: Int32Array | undefined;
 
   constructor(src: string, tokens: Token[], comments: Comment[], lexErrors: ParseError[], initialDepth = 0) {
     this.src = src;
@@ -542,61 +544,111 @@ class Parser {
   /**
    * Zero-parse token lookahead checking whether consecutive `[Attr(...)]` tokens immediately precede
    * `param` or `class`/`enum`, preventing exponential O(3^D) speculative parsing of nested scriptblocks.
-   * Uses a lazy O(N) paren-match table if a scan exceeds 128 tokens so unclosed `(` never causes O(N^2) rescans.
+   * Memoizes scanned `[Attr(...)]` chains so malformed consecutive chains stay strictly O(N).
    */
   private looksLikeLeadingAttrBefore(target: 'param' | 'typeDecl'): boolean {
-    let idx = this.pos;
+    const startPos = this.pos;
     const n = this.tokens.length;
-    let count = 0;
-    while (idx < n && this.tokens[idx].kind === 'op' && this.tokens[idx].text === '[') {
-      idx++;
-      if (idx >= n || (this.tokens[idx].kind !== 'ident' && this.tokens[idx].kind !== 'keyword')) return false;
-      idx++;
-      while (idx + 1 < n && this.tokens[idx].kind === 'op' && this.tokens[idx].text === '.'
-        && (this.tokens[idx + 1].kind === 'ident' || this.tokens[idx + 1].kind === 'keyword')) {
-        idx += 2;
-      }
-      if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== '(') return false;
-      if (this.matchingParen) {
-        const close = this.matchingParen[idx];
-        if (close < 0) return false;
-        idx = close + 1;
-      } else {
-        const openIdx = idx;
-        idx++;
-        let parenDepth = 1;
-        let steps = 0;
-        while (idx < n && parenDepth > 0) {
-          if (++steps > 128) {
-            const close = this.getMatchingParenTable()[openIdx];
-            if (close < 0) return false;
-            idx = close + 1;
-            parenDepth = 0;
-            break;
-          }
-          const tk = this.tokens[idx];
-          if (tk.kind === 'op') {
-            if (tk.text === '(' || tk.text === '@(' || tk.text === '$(') parenDepth++;
-            else if (tk.text === ')') parenDepth--;
-          }
-          idx++;
+    let idx = startPos;
+    let cachedEnd = this.attrChainEnd?.get(startPos);
+
+    if (cachedEnd === undefined) {
+      let count = 0;
+      const visited: number[] = [];
+      let broken = false;
+      while (idx < n && this.tokens[idx].kind === 'op' && this.tokens[idx].text === '[') {
+        const hit = this.attrChainEnd?.get(idx);
+        if (hit !== undefined) {
+          if (hit < 0) broken = true;
+          else idx = hit;
+          break;
         }
-        if (parenDepth !== 0) return false;
+        visited.push(idx);
+        idx++;
+        if (idx >= n || (this.tokens[idx].kind !== 'ident' && this.tokens[idx].kind !== 'keyword')) { broken = true; break; }
+        idx++;
+        while (idx + 1 < n && this.tokens[idx].kind === 'op' && this.tokens[idx].text === '.'
+          && (this.tokens[idx + 1].kind === 'ident' || this.tokens[idx + 1].kind === 'keyword')) {
+          idx += 2;
+        }
+        if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== '(') { broken = true; break; }
+        if (this.matchingParen) {
+          const close = this.matchingParen[idx];
+          if (close < 0) { broken = true; break; }
+          idx = close + 1;
+        } else {
+          const openIdx = idx;
+          idx++;
+          let parenDepth = 1;
+          let steps = 0;
+          while (idx < n && parenDepth > 0) {
+            if (++steps > 128) {
+              const close = this.getMatchingParenTable()[openIdx];
+              if (close < 0) { parenDepth = 1; break; }
+              idx = close + 1;
+              parenDepth = 0;
+              break;
+            }
+            const tk = this.tokens[idx];
+            if (tk.kind === 'op') {
+              if (tk.text === '(' || tk.text === '@(' || tk.text === '$(') parenDepth++;
+              else if (tk.text === ')') parenDepth--;
+            }
+            idx++;
+          }
+          if (parenDepth !== 0) { broken = true; break; }
+        }
+        if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== ']') { broken = true; break; }
+        idx++;
+        count++;
       }
-      if (idx >= n || this.tokens[idx].kind !== 'op' || this.tokens[idx].text !== ']') return false;
-      idx++;
-      count++;
+      cachedEnd = broken || (count === 0 && visited.length === 0) ? -1 : idx;
+      if (visited.length > 1 || broken) {
+        if (!this.attrChainEnd) this.attrChainEnd = new Map();
+        for (const v of visited) this.attrChainEnd.set(v, cachedEnd);
+      }
     }
-    if (count === 0 || idx >= n) return false;
-    const next = this.tokens[idx];
+
+    if (cachedEnd < 0 || cachedEnd >= n) return false;
+    const next = this.tokens[cachedEnd];
     if (next.kind !== 'keyword') return false;
     const kw = next.text.toLowerCase();
     if (target === 'param') {
       if (kw !== 'param') return false;
-      const after = this.tokens[idx + 1];
+      const after = this.tokens[cachedEnd + 1];
       return !(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '=');
     }
     return kw === 'class' || kw === 'enum';
+  }
+
+  private getNonTypeTokenPrefix(): Int32Array {
+    if (this.nonTypeTokenPrefix) return this.nonTypeTokenPrefix;
+    const n = this.tokens.length;
+    const pref = new Int32Array(n + 1);
+    let acc = 0;
+    for (let i = 0; i < n; i++) {
+      const t = this.tokens[i];
+      const prev = i > 0 ? this.tokens[i - 1] : undefined;
+      const next = i + 1 < n ? this.tokens[i + 1] : undefined;
+      let valid = false;
+      if (t.kind === 'ident' || t.kind === 'keyword') {
+        // Adjacent ident/keyword tokens without `.`/`+`/`,`/`[`/`]` are invalid unless CLR arity `` `1 ``
+        const prevWord = prev && (prev.kind === 'ident' || prev.kind === 'keyword');
+        valid = !prevWord || (t.kind === 'ident' && t.text.startsWith('`') && t.start === prev.end);
+      } else if (t.kind === 'op') {
+        if (t.text === '.' || t.text === ',' || t.text === '[' || t.text === ']') {
+          valid = true;
+        } else if (t.text === '+' && next && (next.kind === 'ident' || next.kind === 'keyword')) {
+          valid = true;
+        }
+      } else if (t.kind === 'number' && prev && prev.kind === 'ident' && prev.text.startsWith('`') && t.start === prev.end) {
+        valid = true;
+      }
+      if (!valid) acc++;
+      pref[i + 1] = acc;
+    }
+    this.nonTypeTokenPrefix = pref;
+    return pref;
   }
 
   private tryParseLeadingAttributes(): AttributeNode[] {
@@ -2460,6 +2512,11 @@ class Parser {
     if (!afterClose || afterClose.lineBreakBefore || afterClose.kind !== 'op' || afterClose.text !== '(' || afterClose.start !== this.tokens[closeIdx].end) {
       return undefined;
     }
+    // Reject spans containing any non-type token in O(1) to prevent O(D*N) speculative backtracking
+    if (this.nonTypeTokenPrefix || closeIdx - this.pos > 32) {
+      const pref = this.getNonTypeTokenPrefix();
+      if (pref[closeIdx] - pref[this.pos + 1] > 0) return undefined;
+    }
 
     const saved = this.pos;
     const savedErrs = this.errors.length;
@@ -2920,7 +2977,7 @@ class Parser {
             continue;
           }
           if (top.kind === 'double') {
-            if (c === 96) { p += 2; continue; }
+            if (c === 96) { p += p + 1 < limit ? 2 : 1; continue; }
             if (c === 36 && p + 1 < limit && raw.charCodeAt(p + 1) === 40) {
               stack.push({ kind: 'sub', parens: 1 });
               p += 2;
@@ -2944,7 +3001,7 @@ class Parser {
             continue;
           }
           // top.kind === 'sub'
-          if (c === 96) { p += 2; continue; }
+          if (c === 96) { p += p + 1 < limit ? 2 : 1; continue; }
           if (c === 36 && p + 1 < limit && raw.charCodeAt(p + 1) === 123) {
             p += 2;
             while (p < limit) {
@@ -3011,7 +3068,7 @@ class Parser {
           parts.push({
             kind: 'SubExpr',
             start: baseOffset + subStart,
-            end: baseOffset + p,
+            end: baseOffset + Math.min(limit, p),
             body: sub.root,
           });
         }

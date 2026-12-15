@@ -13,7 +13,7 @@ import { parse } from './core/parser';
 import { escapePsSingle } from './core/runtime';
 import { parseScriptAnalyzerJson, rewriteEdits, type ExternalCorrection } from './core/tools';
 import { activeFolder, attachExitGrace, killProcessTree, psFileOf, resolvePowerShellExecutable } from './launchpad';
-import { isUnderDir } from './workspace';
+import { isUnderDir, type Workspace } from './workspace';
 
 const MAX_PSSA_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_CORRECTIONS_FILES = 500;
@@ -63,9 +63,12 @@ async function findPssaSettingsFile(startPath?: string, folder?: vscode.Workspac
   return undefined;
 }
 
-export function registerTools(log: vscode.LogOutputChannel): ToolsController {
+export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspace): ToolsController {
   const collection = vscode.languages.createDiagnosticCollection('openps-pssa');
   const correctionsByFile = new Map<string, ExternalCorrection[]>();
+  const fileLastSeq = new Map<string, number>();
+  const deletedAtSeq = new Map<string, number>();
+  let seqCounter = 0;
   const running = new Set<string>();
   const pendingReruns = new Map<string, { targetPath: string; folder?: vscode.WorkspaceFolder; interactive: boolean }>();
   const activeProcs = new Set<ChildProcess>();
@@ -73,6 +76,24 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   let pssaActive = 0;
   const pssaQueue: Array<() => void> = [];
   let disposed = false;
+
+  const markDeleted = (normPath: string) => {
+    const seq = ++seqCounter;
+    if (deletedAtSeq.has(normPath)) deletedAtSeq.delete(normPath);
+    else if (deletedAtSeq.size >= 500) {
+      const oldest = deletedAtSeq.keys().next().value;
+      if (oldest !== undefined) deletedAtSeq.delete(oldest);
+    }
+    deletedAtSeq.set(normPath, seq);
+    fileLastSeq.delete(normPath);
+  };
+
+  const wasDeletedAfter = (normFile: string, sinceSeq: number): boolean => {
+    for (const [delPath, delSeq] of deletedAtSeq) {
+      if (delSeq > sinceSeq && isUnderDir(normFile, delPath)) return true;
+    }
+    return false;
+  };
 
   const withPssaSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
     if (disposed) return fn();
@@ -105,18 +126,26 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     correctionsByFile.set(normFile, items);
   };
 
-  const clearUnderPath = (targetPath: string) => {
+  const clearUnderPath = (targetPath: string, maxSeq?: number) => {
     const normTarget = resolve(targetPath);
     const toDelete: vscode.Uri[] = [];
     collection.forEach((uri) => {
       if (uri.scheme !== 'file') return;
       if (isUnderDir(uri.fsPath, normTarget)) {
+        const normKey = resolve(uri.fsPath).toLowerCase();
+        if (maxSeq !== undefined && (fileLastSeq.get(normKey) ?? 0) > maxSeq) return;
         toDelete.push(uri);
       }
     });
     for (const u of toDelete) collection.delete(u);
     for (const k of [...correctionsByFile.keys()]) {
-      if (isUnderDir(k, normTarget)) correctionsByFile.delete(k);
+      if (isUnderDir(k, normTarget)) {
+        if (maxSeq !== undefined && (fileLastSeq.get(k) ?? 0) > maxSeq) continue;
+        correctionsByFile.delete(k);
+      }
+    }
+    if (maxSeq === undefined) {
+      markDeleted(normTarget.toLowerCase());
     }
   };
 
@@ -159,7 +188,8 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       if (disposed) return;
       const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
 
-      // Snapshot open document versions right before running so stale corrections are never stored if edited mid-run
+      // Snapshot sequence and open document versions right before spawning PSSA
+      const runStartSeq = ++seqCounter;
       const openDocVersions = new Map<string, number>();
       for (const d of vscode.workspace.textDocuments) {
         if (d.uri.scheme === 'file') openDocVersions.set(resolve(d.uri.fsPath).toLowerCase(), d.version);
@@ -185,12 +215,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         let timedOut = false;
         let overflowed = false;
         let settled = false;
-        const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
-          cwd: folder?.uri.fsPath ?? (isFileTarget ? dirname(targetPath) : targetPath),
-          stdio: ['ignore', 'pipe', 'pipe'],
-          detached: process.platform !== 'win32',
-          windowsHide: true,
-        });
+        let proc: ChildProcess;
+        try {
+          proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
+            cwd: folder?.uri.fsPath ?? (isFileTarget ? dirname(targetPath) : targetPath),
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
+            windowsHide: true,
+          });
+        } catch {
+          resolveOut({ stdout: '', code: -1, timedOut: false, overflowed: false });
+          return;
+        }
         activeProcs.add(proc);
         const timer = setTimeout(() => {
           activeTimers.delete(timer);
@@ -248,7 +284,7 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         return;
       }
 
-      clearUnderPath(targetPath);
+      clearUnderPath(targetPath, runStartSeq);
 
       const baseDir = folder?.uri.fsPath ?? (isFileTarget ? dirname(targetPath) : targetPath);
       const items = parseScriptAnalyzerJson(result.stdout, targetPath);
@@ -261,6 +297,11 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       for (const item of items) {
         const rawFile = item.file || targetPath;
         const fileKey = isAbsolute(rawFile) ? rawFile : resolve(baseDir, rawFile);
+        const normFile = resolve(fileKey).toLowerCase();
+        // Do not resurrect files deleted mid-run or overwrite newer per-file save results with an older workspace run
+        if (wasDeletedAfter(normFile, runStartSeq) || (fileLastSeq.get(normFile) ?? 0) > runStartSeq) {
+          continue;
+        }
         const sev = item.severity === 'error'
           ? vscode.DiagnosticSeverity.Error
           : item.severity === 'warning'
@@ -285,7 +326,6 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         else byFile.set(fileKey, [d]);
 
         if (item.corrections && item.corrections.length > 0) {
-          const normFile = resolve(fileKey).toLowerCase();
           const curDoc = curDocsByPath.get(normFile);
           const snapVer = openDocVersions.get(normFile);
           // Reject stale corrections if the file is open and was opened or edited mid-run
@@ -297,11 +337,23 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         }
       }
 
+      if (isFileTarget) {
+        const normTarget = resolve(targetPath).toLowerCase();
+        if (!wasDeletedAfter(normTarget, runStartSeq) && (fileLastSeq.get(normTarget) ?? 0) <= runStartSeq) {
+          fileLastSeq.set(normTarget, runStartSeq);
+        }
+      }
       for (const [normFile, cList] of pendingCorrections) {
         setCorrections(normFile, cList);
       }
 
       for (const [file, diags] of byFile) {
+        const normFile = resolve(file).toLowerCase();
+        if (fileLastSeq.size >= 2000 && !fileLastSeq.has(normFile)) {
+          const oldest = fileLastSeq.keys().next().value;
+          if (oldest !== undefined) fileLastSeq.delete(oldest);
+        }
+        fileLastSeq.set(normFile, runStartSeq);
         collection.set(vscode.Uri.file(file), diags);
       }
 
@@ -330,18 +382,20 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     const rt = await resolvePowerShellExecutable(document.uri);
     if (disposed || !rt || token?.isCancellationRequested) return undefined;
 
+    const startVersion = document.version;
     const original = document.getText();
     const maxFormatBytes = Math.max(Buffer.byteLength(original, 'utf8') * 4, 8 * 1024 * 1024);
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
     const startDir = document.uri.scheme === 'file' ? dirname(document.uri.fsPath) : folder?.uri.fsPath;
     const settingsFile = await findPssaSettingsFile(startDir, folder);
     if (disposed || token?.isCancellationRequested) return undefined;
+    if (document.version !== startVersion) return [];
     const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
     const psCmd = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; $__sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $OutputEncoding); $raw = $__sr.ReadToEnd(); if (-not (Get-Command Invoke-Formatter -ErrorAction SilentlyContinue)) { exit 42 }; $fmt = Invoke-Formatter -ScriptDefinition $raw${settingsArg}; if ($null -eq $fmt) { exit 1 }; $__sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $OutputEncoding); $__sw.Write([string]$fmt); $__sw.Flush() } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
 
-    const formatted = await new Promise<string | undefined>((resolveOut) => {
-      if (disposed || token?.isCancellationRequested) {
+    const formatted = await withPssaSlot(() => new Promise<string | undefined>((resolveOut) => {
+      if (disposed || token?.isCancellationRequested || document.version !== startVersion) {
         resolveOut(undefined);
         return;
       }
@@ -350,12 +404,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       let outBytes = 0;
       let overflowed = false;
       let settled = false;
-      const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
-        cwd: folder?.uri.fsPath ?? startDir,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: process.platform !== 'win32',
-        windowsHide: true,
-      });
+      let proc: ChildProcess;
+      try {
+        proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded], {
+          cwd: folder?.uri.fsPath ?? startDir,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+        });
+      } catch {
+        resolveOut(undefined);
+        return;
+      }
       activeProcs.add(proc);
       const cancelSub = token?.onCancellationRequested(() => killProcessTree(proc));
       const timer = setTimeout(() => {
@@ -400,9 +460,12 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       });
       proc.on('error', () => finish(undefined));
       proc.stdin?.end(original, 'utf8');
-    });
+    }));
 
-    if (disposed || formatted === undefined || token?.isCancellationRequested) return undefined;
+    if (disposed || token?.isCancellationRequested) return undefined;
+    // Never apply edits computed against an older document version or fall back to built-in formatter
+    if (document.version !== startVersion) return [];
+    if (formatted === undefined) return undefined;
     if (!formatted.trim() && original.trim()) return undefined;
     if (formatted === original) return [];
     if (parse(formatted, document.uri.toString()).errors.length > 0) return undefined;
@@ -421,6 +484,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   const onClose = vscode.workspace.onDidCloseTextDocument((d) => {
     if (d.uri.scheme === 'file') {
       correctionsByFile.delete(resolve(d.uri.fsPath).toLowerCase());
+      if (!vscode.workspace.getWorkspaceFolder(d.uri)) {
+        collection.delete(d.uri);
+      }
+    }
+  });
+
+  const onWorkspaceDocChange = workspace?.onDidChangeDoc((uriStr) => {
+    if (!workspace.index.files.has(uriStr)) {
+      try {
+        const u = vscode.Uri.parse(uriStr);
+        if (u.scheme === 'file') clearUnderPath(u.fsPath);
+      } catch { /* ignore */ }
     }
   });
 
@@ -486,6 +561,8 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     for (const wake of waiters) wake();
     pendingReruns.clear();
     correctionsByFile.clear();
+    fileLastSeq.clear();
+    deletedAtSeq.clear();
     for (const proc of activeProcs) killProcessTree(proc);
     activeProcs.clear();
   });
@@ -493,6 +570,17 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   return {
     formatWithScriptAnalyzer,
     getCorrections,
-    disposables: [collection, onEdit, onClose, onDelete, onRename, onFolders, onSave, analyseCmd, killActive],
+    disposables: [
+      collection,
+      onEdit,
+      onClose,
+      ...(onWorkspaceDocChange ? [onWorkspaceDocChange] : []),
+      onDelete,
+      onRename,
+      onFolders,
+      onSave,
+      analyseCmd,
+      killActive,
+    ],
   };
 }

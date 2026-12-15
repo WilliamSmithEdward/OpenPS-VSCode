@@ -52,6 +52,18 @@ export function parseProfileJson(text: string): ProfileData | undefined {
     if (typeof v === 'number' || typeof v === 'boolean') return String(v);
     return fallback;
   };
+  const safeFiniteNum = (v: unknown, fallback: number): number => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (!t) return fallback;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : fallback;
+    }
+    return fallback;
+  };
+  const safeNonNeg = (v: unknown, fallback = 0): number => Math.max(0, safeFiniteNum(v, fallback));
+  const safeNonNegInt = (v: unknown, fallback = 0): number => Math.max(0, Math.floor(safeFiniteNum(v, fallback)));
 
   if (obj.functions !== undefined && obj.functions !== null && typeof obj.functions === 'object') {
     const rawFuncs = Array.isArray(obj.functions) ? obj.functions : [obj.functions];
@@ -60,9 +72,14 @@ export function parseProfileJson(text: string): ProfileData | undefined {
     for (const item of rawFuncs) {
       if (!item || typeof item !== 'object') continue;
       const f = item as Record<string, unknown>;
-      const selfUs = Number(f.selfUs ?? (Number(f.selfMs ?? 0) * 1000)) || 0;
-      const inclusiveUs = Number(f.inclusiveUs ?? (Number(f.inclusiveMs ?? 0) * 1000)) || selfUs;
-      totalUs += selfUs;
+      const selfFromMs = safeNonNeg(f.selfMs, 0) * 1000;
+      const selfUs = f.selfUs !== undefined ? safeNonNeg(f.selfUs, 0) : (Number.isFinite(selfFromMs) ? selfFromMs : 0);
+      const inclFromMs = safeNonNeg(f.inclusiveMs, 0) * 1000;
+      const rawIncl = f.inclusiveUs !== undefined
+        ? safeNonNeg(f.inclusiveUs, selfUs)
+        : (f.inclusiveMs !== undefined && Number.isFinite(inclFromMs) ? inclFromMs : selfUs);
+      const inclusiveUs = rawIncl > 0 ? rawIncl : selfUs;
+      if (Number.isFinite(totalUs + selfUs)) totalUs += selfUs;
       const rawCallers = Array.isArray(f.callers)
         ? f.callers
         : f.callers && typeof f.callers === 'object'
@@ -73,14 +90,14 @@ export function parseProfileJson(text: string): ProfileData | undefined {
         .map((c) => ({
           name: safeStr(c.name),
           file: safeStr(c.file),
-          line: Number(c.line ?? 0) || 0,
-          calls: Number(c.calls ?? 1) || 1,
+          line: safeNonNegInt(c.line, 0),
+          calls: Math.max(1, safeNonNegInt(c.calls, 1)),
         }));
       functions.push({
         name: safeStr(f.name, '(script)') || '(script)',
         file: safeStr(f.file),
-        line: Number(f.line ?? 0) || 0,
-        calls: Number(f.calls ?? 1) || 1,
+        line: safeNonNegInt(f.line, 0),
+        calls: Math.max(1, safeNonNegInt(f.calls, 1)),
         selfUs,
         inclusiveUs,
         callers,
@@ -99,7 +116,7 @@ export function parseProfileJson(text: string): ProfileData | undefined {
           return {
             name: safeStr(rec.name) || undefined,
             file: safeStr(rec.file) || undefined,
-            line: Number(rec.line ?? 0) || 0,
+            line: safeNonNegInt(rec.line, 0),
           };
         })
       : [];
@@ -165,24 +182,26 @@ export function parseProfileJson(text: string): ProfileData | undefined {
       for (let i = 0; i < samples.length; i++) {
         const stack = samples[i];
         if (!Array.isArray(stack)) continue;
-        const w = (Number(weights[i]) || 0) * factor;
-        totalUs += w;
+        const wRaw = safeNonNeg(weights[i], 0) * factor;
+        const w = Number.isFinite(wRaw) ? wRaw : 0;
+        if (Number.isFinite(totalUs + w)) totalUs += w;
         const seen = new Set<string>();
         for (let d = 0; d < stack.length; d++) {
-          const idx = Number(stack[d]);
-          if (!Number.isFinite(idx)) continue;
-          const fn = getFn(idx);
-          const fk = frameKey(idx);
+          const idx = safeFiniteNum(stack[d], NaN);
+          if (!Number.isFinite(idx) || idx < 0) continue;
+          const intIdx = Math.floor(idx);
+          const fn = getFn(intIdx);
+          const fk = frameKey(intIdx);
           if (!seen.has(fk)) {
             seen.add(fk);
-            fn.inclusiveUs += w;
+            if (Number.isFinite(fn.inclusiveUs + w)) fn.inclusiveUs += w;
           }
           if (d === stack.length - 1) {
-            fn.selfUs += w;
+            if (Number.isFinite(fn.selfUs + w)) fn.selfUs += w;
             fn.calls++;
             if (d > 0) {
-              const prevIdx = Number(stack[d - 1]);
-              if (Number.isFinite(prevIdx)) recordCaller(idx, prevIdx);
+              const prevIdx = safeFiniteNum(stack[d - 1], NaN);
+              if (Number.isFinite(prevIdx) && prevIdx >= 0) recordCaller(intIdx, Math.floor(prevIdx));
             }
           }
         }
@@ -195,28 +214,33 @@ export function parseProfileJson(text: string): ProfileData | undefined {
         if (!rawEv || typeof rawEv !== 'object') continue;
         const ev = rawEv as { type?: unknown; at?: unknown; frame?: unknown };
         if (typeof ev.frame !== 'number' || typeof ev.at !== 'number') continue;
+        if (!Number.isFinite(ev.frame) || ev.frame < 0 || !Number.isFinite(ev.at)) continue;
+        const frameIdx = Math.floor(ev.frame);
         const atUs = ev.at * factor;
+        if (!Number.isFinite(atUs)) continue;
         if (ev.type === 'O') {
           if (stack.length > 0) {
-            recordCaller(ev.frame, stack[stack.length - 1].frame);
+            recordCaller(frameIdx, stack[stack.length - 1].frame);
           }
-          const key = frameKey(ev.frame);
-          stack.push({ frame: ev.frame, key, openAt: atUs, childUs: 0 });
+          const key = frameKey(frameIdx);
+          stack.push({ frame: frameIdx, key, openAt: atUs, childUs: 0 });
           activeKeyCount.set(key, (activeKeyCount.get(key) ?? 0) + 1);
         } else if (ev.type === 'C' && stack.length > 0) {
           const top = stack.pop()!;
           const remaining = (activeKeyCount.get(top.key) ?? 1) - 1;
           if (remaining <= 0) activeKeyCount.delete(top.key);
           else activeKeyCount.set(top.key, remaining);
-          const dur = Math.max(0, atUs - top.openAt);
-          const self = Math.max(0, dur - top.childUs);
+          const rawDur = atUs - top.openAt;
+          const dur = Number.isFinite(rawDur) ? Math.max(0, rawDur) : 0;
+          const rawSelf = dur - top.childUs;
+          const self = Number.isFinite(rawSelf) ? Math.max(0, rawSelf) : 0;
           const fn = getFn(top.frame);
           fn.calls++;
-          fn.selfUs += self;
+          if (Number.isFinite(fn.selfUs + self)) fn.selfUs += self;
           // O(1) recursion guard: only add inclusive time on outermost frame closure
-          if (remaining <= 0) fn.inclusiveUs += dur;
-          totalUs += self;
-          if (stack.length > 0) {
+          if (remaining <= 0 && Number.isFinite(fn.inclusiveUs + dur)) fn.inclusiveUs += dur;
+          if (Number.isFinite(totalUs + self)) totalUs += self;
+          if (stack.length > 0 && Number.isFinite(stack[stack.length - 1].childUs + dur)) {
             stack[stack.length - 1].childUs += dur;
           }
         }

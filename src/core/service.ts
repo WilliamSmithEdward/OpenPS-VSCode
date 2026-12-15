@@ -322,7 +322,8 @@ function docsUrlForSym(sym: Sym): { url: string; label: string } | undefined {
   }
   if (modLower === 'dotnet.types') {
     if (sym.container) {
-      const containerSlug = DOTNET_FQN_MAP[sym.container.toLowerCase()]?.toLowerCase();
+      const cKey = sym.container.toLowerCase();
+      const containerSlug = Object.hasOwn(DOTNET_FQN_MAP, cKey) ? DOTNET_FQN_MAP[cKey].toLowerCase() : undefined;
       if (!containerSlug) return undefined;
       if (sym.isConstructor) {
         return {
@@ -335,7 +336,7 @@ function docsUrlForSym(sym: Sym): { url: string; label: string } | undefined {
         label: 'Microsoft Learn',
       };
     }
-    const slug = DOTNET_FQN_MAP[sym.key]?.toLowerCase();
+    const slug = Object.hasOwn(DOTNET_FQN_MAP, sym.key) ? DOTNET_FQN_MAP[sym.key].toLowerCase() : undefined;
     if (!slug) return undefined;
     return {
       url: `https://learn.microsoft.com/dotnet/api/${slug}`,
@@ -343,6 +344,37 @@ function docsUrlForSym(sym: Sym): { url: string; label: string } | undefined {
     };
   }
   return undefined;
+}
+
+function mdCodeBlock(lang: string, body: string): string {
+  let maxRun = 0;
+  let curRun = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body.charCodeAt(i) === 96) {
+      curRun++;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 0;
+    }
+  }
+  const fence = '`'.repeat(Math.max(3, maxRun + 1));
+  return `${fence}${lang}\n${body}\n${fence}`;
+}
+
+function mdInlineCode(text: string): string {
+  let maxRun = 0;
+  let curRun = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 96) {
+      curRun++;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 0;
+    }
+  }
+  const delim = '`'.repeat(maxRun + 1);
+  const pad = text.startsWith('`') || text.endsWith('`') || text.startsWith(' ') || text.endsWith(' ') ? ' ' : '';
+  return `${delim}${pad}${text}${pad}${delim}`;
 }
 
 function formatByteBreakdown(bytes: number): string {
@@ -1511,9 +1543,7 @@ export class Service {
       const prev = l.literalPreview ? ` = ${l.literalPreview}` : '';
       const kindLabel = l.isParam ? 'parameter' : 'local variable';
       const lines = [
-        '```powershell',
-        `(${kindLabel}) ${ty}$${l.name}${prev}`,
-        '```',
+        mdCodeBlock('powershell', `(${kindLabel}) ${ty}$${l.name}${prev}`),
       ];
       if (l.objectProps && l.objectProps.size > 0) {
         const preview = [...l.objectProps.values()].slice(0, 6).map((p) => `\`${p.name}: ${p.type}\``).join(', ');
@@ -1530,9 +1560,7 @@ export class Service {
     if (resolved.kind === 'param') {
       const p = resolved.param;
       const parts = [
-        '```powershell',
-        `(parameter) ${resolved.cmd.name} -${p.name}${p.type ? ` [${p.type}]` : ''}${p.defaultValue ? ` = ${p.defaultValue}` : ''}`,
-        '```',
+        mdCodeBlock('powershell', `(parameter) ${resolved.cmd.name} -${p.name}${p.type ? ` [${p.type}]` : ''}${p.defaultValue ? ` = ${p.defaultValue}` : ''}`),
       ];
       const badges: string[] = [];
       if (p.mandatory) badges.push('Mandatory');
@@ -1548,12 +1576,12 @@ export class Service {
     }
 
     const sym = resolved.sym;
-    const parts: string[] = ['```powershell', formatSymSignature(sym), '```'];
+    const parts: string[] = [mdCodeBlock('powershell', formatSymSignature(sym))];
     if (resolved.viaAlias) {
-      parts.push(`*Alias \`${resolved.viaAlias.alias}\` -> \`${sym.name}\`*`);
+      parts.push(`*Alias ${mdInlineCode(resolved.viaAlias.alias)} -> ${mdInlineCode(sym.name)}*`);
     }
     if (sym.aliases && sym.aliases.length > 0) {
-      parts.push(`Aliases: ${sym.aliases.map((a) => `\`${a}\``).join(', ')}`);
+      parts.push(`Aliases: ${sym.aliases.map((a) => mdInlineCode(a)).join(', ')}`);
     }
     if (sym.isDeprecated) {
       parts.push(`*Deprecated*${sym.help?.deprecated ? `: ${sym.help.deprecated}` : ''}`);
@@ -1565,10 +1593,10 @@ export class Service {
       parts.push('', sym.help.description);
     }
     if (sym.help?.outputs) {
-      parts.push('', `**Outputs:** \`${sym.help.outputs}\``);
+      parts.push('', `**Outputs:** ${mdInlineCode(sym.help.outputs)}`);
     }
     if (sym.help?.examples && sym.help.examples.length > 0) {
-      parts.push('', '**Example:**', '```powershell', sym.help.examples[0], '```');
+      parts.push('', '**Example:**', mdCodeBlock('powershell', sym.help.examples[0]));
     }
     const docLink = docsUrlForSym(sym);
     if (docLink) {
@@ -2010,7 +2038,7 @@ export class Service {
         const replaceSpan: Span = { start: offset - typeCapture.length, end: offset };
         for (const s of this.index.types) {
           if (seen.has(s.key)) continue;
-          const fqnSlug = DOTNET_FQN_MAP[s.key];
+          const fqnSlug = Object.hasOwn(DOTNET_FQN_MAP, s.key) ? DOTNET_FQN_MAP[s.key] : undefined;
           const cleanFqn = fqnSlug ? fqnSlug.replace(/-\d+$/, '') : undefined;
           const matchesShort = !prefix || s.key.includes(prefix);
           const matchesFqn = Boolean(prefix && cleanFqn && cleanFqn.toLowerCase().includes(prefix));
@@ -2605,8 +2633,21 @@ export class Service {
           const slash = n.name.indexOf('\\');
           const cmdKey = (slash > 0 ? n.name.slice(slash + 1) : n.name).toLowerCase();
           if (cmdKey === key) {
-            const start = slash > 0 ? n.nameSpan.start + slash + 1 : n.nameSpan.start;
-            out.push({ uri: open.doc.uri, start, end: n.nameSpan.end, isWrite: false });
+            let start = n.nameSpan.start;
+            let end = n.nameSpan.end;
+            if (slash > 0) {
+              const rawText = open.doc.text.slice(n.nameSpan.start, n.nameSpan.end);
+              const quoteOff = (rawText.startsWith("'") && rawText.endsWith("'"))
+                || (rawText.startsWith('"') && rawText.endsWith('"'))
+                ? 1
+                : 0;
+              const slashInRaw = rawText.indexOf('\\', quoteOff);
+              if (slashInRaw >= quoteOff) {
+                start = n.nameSpan.start + slashInRaw + 1;
+                end = n.nameSpan.end - quoteOff;
+              }
+            }
+            out.push({ uri: open.doc.uri, start, end, isWrite: false });
           }
         }
       });
