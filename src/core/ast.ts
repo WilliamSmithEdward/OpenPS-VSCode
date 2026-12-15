@@ -827,9 +827,9 @@ function childCovering(node: AstNode, offset: number): AstNode | undefined {
 export function pathAt(root: AstNode, offset: number): AstNode[] {
   const path: AstNode[] = [root];
   let cur: AstNode = root;
-  for (let guard = 0; guard < 512; guard++) {
+  for (let guard = 0; guard < 65536; guard++) {
     const next = childCovering(cur, offset);
-    if (!next) break;
+    if (!next || next === cur) break;
     path.push(next);
     cur = next;
   }

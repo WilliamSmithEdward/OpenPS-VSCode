@@ -4,7 +4,7 @@
  * Exported Functions with exact line navigation, and clean directory trees),
  * plus standalone workspace scripts. Refreshes only on structural index changes.
  */
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { ManifestInfo } from './core/manifest';
@@ -12,6 +12,15 @@ import { isUnderDir, type Workspace } from './workspace';
 
 const HIDDEN_DIRS = new Set(['.git', 'node_modules', 'out', 'output', 'dist', 'TestResults', '.vscode-test']);
 const PS_FILES_RE = /\.(?:ps1|psm1|psd1|ps1xml|pssc|psrc|json|md)$/i;
+const MAX_TREE_DEPTH = 24;
+const MAX_DIR_ENTRIES = 1000;
+const MAX_SYMLINK_STATS = 200;
+const REFRESH_DEBOUNCE_MS = 200;
+
+function pathKey(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
 
 type ModNode =
   | { kind: 'module'; manifest: ManifestInfo; dir: string; manifestUri: string }
@@ -20,11 +29,22 @@ type ModNode =
   | { kind: 'exportsGroup'; manifest: ManifestInfo; moduleDir: string }
   | { kind: 'exportFn'; name: string; moduleDir: string; manifestUri: string; idx: number }
   | { kind: 'scriptsRoot'; dir: string; label: string }
-  | { kind: 'folder'; path: string; name: string; scopeId: string }
+  | { kind: 'folder'; path: string; name: string; scopeId: string; ancestors: ReadonlySet<string>; depth: number }
   | { kind: 'file'; path: string; name: string; scopeId: string };
 
 export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[] {
   const emitter = new vscode.EventEmitter<ModNode | undefined>();
+  let refreshTimer: NodeJS.Timeout | undefined;
+  let disposed = false;
+
+  const scheduleRefresh = () => {
+    if (disposed) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      if (!disposed) emitter.fire(undefined);
+    }, REFRESH_DEBOUNCE_MS);
+  };
 
   const findExportedSym = (name: string, moduleDir?: string) => {
     const candidates = (workspace.index.byName.get(name.toLowerCase()) ?? []).filter(
@@ -183,12 +203,14 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
           .map((name, idx): ModNode => ({ kind: 'exportFn', name, moduleDir: node.moduleDir, manifestUri: node.manifest.uri, idx }));
       }
       if (node.kind !== 'module' && node.kind !== 'scriptsRoot' && node.kind !== 'folder') return [];
+      if (node.kind === 'folder' && node.depth >= MAX_TREE_DEPTH) return [];
       const dirPath = node.kind === 'folder' ? node.path : node.dir;
       const scopeId = node.kind === 'module'
         ? node.manifestUri
         : node.kind === 'scriptsRoot'
           ? node.dir
           : node.scopeId;
+      const nextDepth = node.kind === 'folder' ? node.depth + 1 : 1;
 
       const out: ModNode[] = [];
       if (node.kind === 'module') {
@@ -202,37 +224,60 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
       }
       const moduleDirs = new Set<string>();
       for (const m of workspace.index.manifests.values()) {
-        moduleDirs.add(dirname(vscode.Uri.parse(m.uri).fsPath).toLowerCase());
+        moduleDirs.add(pathKey(dirname(vscode.Uri.parse(m.uri).fsPath)));
       }
       try {
+        const canonDir = await realpath(dirPath).catch(() => dirPath);
+        const curAncestors = new Set<string>(node.kind === 'folder' ? node.ancestors : []);
+        curAncestors.add(pathKey(dirPath));
+        curAncestors.add(pathKey(canonDir));
+
+        const isExcluded = workspace.excludeMatcherForDir(dirPath);
         const entries = await readdir(dirPath, { withFileTypes: true });
         const dirs: Array<{ name: string; path: string }> = [];
         const files: Array<{ name: string; path: string }> = [];
+        let symlinkStats = 0;
         for (const e of entries) {
+          if (dirs.length >= MAX_DIR_ENTRIES && files.length >= MAX_DIR_ENTRIES) break;
           if (e.name.startsWith('.') || HIDDEN_DIRS.has(e.name)) continue;
           const full = join(dirPath, e.name);
-          if (workspace.isExcludedPath(full)) continue;
+          if (isExcluded(full)) continue;
           let isDir = e.isDirectory();
           let isFile = e.isFile();
           if (e.isSymbolicLink()) {
+            if (symlinkStats >= MAX_SYMLINK_STATS) continue;
+            symlinkStats++;
             try {
               const st = await stat(full);
               isDir = st.isDirectory();
               isFile = st.isFile();
+              if (isDir) {
+                const targetCanon = await realpath(full);
+                if (curAncestors.has(pathKey(targetCanon))) continue;
+              }
             } catch {
               continue;
             }
           }
           if (isDir) {
-            if (!moduleDirs.has(full.toLowerCase())) dirs.push({ name: e.name, path: full });
-          } else if (isFile && PS_FILES_RE.test(e.name)) {
+            if (dirs.length < MAX_DIR_ENTRIES && !moduleDirs.has(pathKey(full)) && !curAncestors.has(pathKey(full))) {
+              dirs.push({ name: e.name, path: full });
+            }
+          } else if (isFile && files.length < MAX_DIR_ENTRIES && PS_FILES_RE.test(e.name)) {
             files.push({ name: e.name, path: full });
           }
         }
         dirs.sort((a, b) => a.name.localeCompare(b.name));
         files.sort((a, b) => a.name.localeCompare(b.name));
-        for (const d of dirs) out.push({ kind: 'folder', path: d.path, name: d.name, scopeId });
-        for (const f of files) out.push({ kind: 'file', path: f.path, name: f.name, scopeId });
+        let remaining = MAX_DIR_ENTRIES;
+        for (const d of dirs) {
+          if (remaining-- <= 0) break;
+          out.push({ kind: 'folder', path: d.path, name: d.name, scopeId, ancestors: curAncestors, depth: nextDepth });
+        }
+        for (const f of files) {
+          if (remaining-- <= 0) break;
+          out.push({ kind: 'file', path: f.path, name: f.name, scopeId });
+        }
       } catch {
         // Ignore unreadable folder
       }
@@ -245,6 +290,13 @@ export function registerModuleExplorer(workspace: Workspace): vscode.Disposable[
     view,
     emitter,
     openSymCmd,
-    workspace.onDidChangeIndex(() => emitter.fire(undefined)),
+    workspace.onDidChangeIndex(() => scheduleRefresh()),
+    new vscode.Disposable(() => {
+      disposed = true;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+      }
+    }),
   ];
 }

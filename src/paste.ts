@@ -9,6 +9,7 @@ import { pasteUsingEdits } from './core/paste';
 import type { Workspace } from './workspace';
 
 const MIME = 'application/vnd.openps.source';
+const MAX_PASTE_CHARS = 256 * 1024;
 
 export interface PasteController {
   disposables: vscode.Disposable[];
@@ -58,10 +59,20 @@ export function registerPaste(workspace: Workspace): PasteController {
     { language: 'powershell' },
     {
       prepareDocumentPaste(document, ranges, dataTransfer) {
+        if (!vscode.workspace.getConfiguration('openps', document.uri).get<boolean>('paste.addUsings', true)) {
+          return;
+        }
+        if (workspace.doc(document).info.usings.length === 0) return;
+        let totalLen = 0;
+        for (const r of ranges) {
+          totalLen += Math.max(0, document.offsetAt(r.end) - document.offsetAt(r.start)) + 1;
+          if (totalLen > MAX_PASTE_CHARS) return;
+        }
         const copied = ranges.map((r) => document.getText(r)).join('\n');
+        if (copied.length > MAX_PASTE_CHARS) return;
         dataTransfer.set(MIME, new vscode.DataTransferItem(JSON.stringify({ uri: document.uri.toString(), text: copied })));
       },
-      async provideDocumentPasteEdits(document, _ranges, dataTransfer, _context, token) {
+      async provideDocumentPasteEdits(document, ranges, dataTransfer, _context, token) {
         if (!vscode.workspace.getConfiguration('openps', document.uri).get<boolean>('paste.addUsings', true)) {
           return undefined;
         }
@@ -69,17 +80,18 @@ export function registerPaste(workspace: Workspace): PasteController {
         const plainItem = dataTransfer.get('text/plain');
         if (!metaItem || !plainItem) return undefined;
         const plain = await plainItem.asString();
-        if (token.isCancellationRequested) return undefined;
+        if (token.isCancellationRequested || plain.length > MAX_PASTE_CHARS) return undefined;
+        const metaRaw = await metaItem.asString();
+        if (token.isCancellationRequested || metaRaw.length > MAX_PASTE_CHARS * 2 + 4096) return undefined;
         let rawMeta: unknown;
         try {
-          rawMeta = JSON.parse(await metaItem.asString());
+          rawMeta = JSON.parse(metaRaw);
         } catch {
           return undefined;
         }
-        if (token.isCancellationRequested) return undefined;
         if (!rawMeta || typeof rawMeta !== 'object') return undefined;
         const rec = rawMeta as Record<string, unknown>;
-        if (typeof rec.uri !== 'string' || typeof rec.text !== 'string') return undefined;
+        if (typeof rec.uri !== 'string' || typeof rec.text !== 'string' || rec.text.length > MAX_PASTE_CHARS) return undefined;
         const meta = { uri: rec.uri, text: rec.text };
         const normEol = (s: string) => s.replace(/\r\n/g, '\n');
         if (meta.uri === document.uri.toString() || normEol(meta.text) !== normEol(plain)) return undefined;
@@ -97,9 +109,28 @@ export function registerPaste(workspace: Workspace): PasteController {
         );
         if (edits.length === 0) return undefined;
 
+        const mapped = edits.map((e) => ({ range: workspace.rangeOf(toDoc, e), newText: e.newText }));
+        // If pasting at an empty single cursor right at the insertion point (e.g., 0:0 in an empty file),
+        // fold the `using` block into insertText so it never collides with `additionalEdit`.
+        if (
+          mapped.length === 1
+          && ranges.length === 1
+          && ranges[0].isEmpty
+          && mapped[0].range.isEmpty
+          && mapped[0].range.start.isEqual(ranges[0].start)
+        ) {
+          return [new PasteEditCtor(mapped[0].newText + plain, vscode.l10n.t('Paste with using statements'), pasteKind)];
+        }
+        // Drop any additionalEdit that overlaps or touches a non-empty paste range (e.g., Ctrl+A, Ctrl+V)
+        // or collides with a multi-cursor insertion point so VS Code never throws overlapping-range errors.
+        const safeEdits = mapped.filter((e) => !ranges.some((r) => (
+          r.contains(e.range.start) || r.contains(e.range.end) || e.range.contains(r.start)
+        )));
+        if (safeEdits.length === 0) return undefined;
+
         const pasteEdit = new PasteEditCtor(plain, vscode.l10n.t('Paste with using statements'), pasteKind);
         const we = new vscode.WorkspaceEdit();
-        we.set(document.uri, edits.map((e) => vscode.TextEdit.replace(workspace.rangeOf(toDoc, e), e.newText)));
+        we.set(document.uri, safeEdits.map((e) => vscode.TextEdit.replace(e.range, e.newText)));
         pasteEdit.additionalEdit = we;
         return [pasteEdit];
       },

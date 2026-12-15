@@ -529,7 +529,7 @@ function buildCommentHelpAction(text: string, fn: FunctionDecl): CodeActionItem 
   }
 
   // Sync existing `<# ... #>` comment-based help when parameters are missing `.PARAMETER` docs
-  if (fn.helpComment.kind === 'block' && params.length > 0 && /^\s*\.(?:SYNOPSIS|DESCRIPTION|PARAMETER|EXAMPLE)/im.test(fn.helpComment.text)) {
+  if (fn.helpComment.kind === 'block' && params.length > 0 && /^[ \t]*\.(?:SYNOPSIS|DESCRIPTION|PARAMETER|EXAMPLE)/im.test(fn.helpComment.text)) {
     const parsed = parseHelpComment(fn.helpComment.text);
     const missing = params.filter((p) => !parsed?.params.has(p.name.toLowerCase()));
     if (missing.length > 0) {
@@ -602,6 +602,7 @@ function buildConvertToAdvancedFunctionAction(doc: ScriptDoc, fn: FunctionDecl):
   const paramBlockText = `${eol}${bodyIndent}[CmdletBinding()]${eol}${bodyIndent}param(${eol}${paramLines.join(eol)}${eol}${bodyIndent})${eol}`;
 
   // Preserve leading inside-body help comment so it stays before `[CmdletBinding()] param(...)`
+  if (fn.body.end <= fn.body.start || text.charCodeAt(fn.body.start) !== 123) return undefined;
   let insertOffset = fn.body.start + 1;
   if (fn.helpComment && fn.helpComment.start > fn.body.start && fn.helpComment.end < fn.body.end) {
     const firstStmt = fn.body.statements[0] ?? fn.body.namedBlocks[0];
@@ -620,12 +621,22 @@ function buildConvertToAdvancedFunctionAction(doc: ScriptDoc, fn: FunctionDecl):
   };
 }
 
-function buildArrayListConversionEdit(doc: ScriptDoc, varName: string, addSpan: Span): CodeActionItem | undefined {
+function buildArrayListConversionEdit(
+  doc: ScriptDoc,
+  varName: string,
+  addSpan: Span,
+  seenScopes?: Set<string>,
+): CodeActionItem | undefined {
   const path = pathAt(doc.root, addSpan.start);
   const scopeNode: AstNode = [...path].reverse().find(
     (n) => n.kind === 'FunctionDecl' || n.kind === 'ClassMethod',
   ) ?? doc.root;
   const varKey = varName.toLowerCase();
+  if (seenScopes) {
+    const scopeKey = `${scopeNode.start}:${varKey}`;
+    if (seenScopes.has(scopeKey)) return undefined;
+    seenScopes.add(scopeKey);
+  }
   // Never convert a function/method/script parameter to List<object> (caller still passes array)
   const scopeParams: readonly ParameterNode[] = scopeNode.kind === 'FunctionDecl'
     ? [...scopeNode.headerParams, ...(scopeNode.body.paramBlock?.params ?? [])]
@@ -637,6 +648,7 @@ function buildArrayListConversionEdit(doc: ScriptDoc, varName: string, addSpan: 
   const edits: TextEdit[] = [];
   let initOffset = Infinity;
   let earliestAddOffset = Infinity;
+  let activeEditEnd = -1;
   let unsafe = false;
 
   walk(scopeNode, (n) => {
@@ -652,6 +664,12 @@ function buildArrayListConversionEdit(doc: ScriptDoc, varName: string, addSpan: 
       if (target.kind !== 'VarExpr' || (target.scope && target.scope.toLowerCase() !== 'local')) return;
       if (target.name.toLowerCase() !== varKey) return;
 
+      // Reject nested self-assignments like `$r += ($r += $x)` which would emit strictly overlapping edits
+      if (n.start < activeEditEnd) {
+        unsafe = true;
+        return false;
+      }
+
       if (n.operator === '=') {
         if (n.value.kind === 'ArrayExpr' && n.value.elements.length === 0) {
           // If LHS has an array type constraint like `[string[]]$r = @()`, coercing a List back to `[string[]]` crashes `.Add()`
@@ -660,6 +678,7 @@ function buildArrayListConversionEdit(doc: ScriptDoc, varName: string, addSpan: 
             return false;
           }
           initOffset = Math.min(initOffset, n.start);
+          activeEditEnd = Math.max(activeEditEnd, n.end);
           edits.push({
             start: n.value.start,
             end: n.value.end,
@@ -672,6 +691,7 @@ function buildArrayListConversionEdit(doc: ScriptDoc, varName: string, addSpan: 
         }
       } else if (n.operator === '+=') {
         earliestAddOffset = Math.min(earliestAddOffset, n.start);
+        activeEditEnd = Math.max(activeEditEnd, n.end);
         const valText = doc.text.slice(n.value.start, n.value.end).trim();
         if (n.value.kind === 'ArrayExpr') {
           const arrArg = n.value.explicit ? valText : `@(${valText})`;
@@ -729,8 +749,11 @@ export function codeActions(
 
   const overlaps = (s: Span) => s.start <= range.end && s.end >= range.start;
 
-  // 1. Diagnostic-driven Quick Fixes
+  // 1. Diagnostic-driven Quick Fixes (deduplicated and capped so giant selections cannot blow up memory)
+  const seenArrayListFixes = new Set<string>();
+  const MAX_PROBLEM_ACTIONS = 200;
   for (const p of problems) {
+    if (actions.length >= MAX_PROBLEM_ACTIONS) break;
     if (!overlaps(p)) continue;
     const before = actions.length;
 
@@ -917,7 +940,7 @@ export function codeActions(
         });
       }
     } else if (p.code === 'array-addition-in-loop' && p.suggestion) {
-      const listFix = buildArrayListConversionEdit(doc, p.suggestion, p);
+      const listFix = buildArrayListConversionEdit(doc, p.suggestion, p, seenArrayListFixes);
       if (listFix) actions.push(listFix);
     } else if (p.code === 'compile') {
       if (p.message.includes('Trailing comma')) {

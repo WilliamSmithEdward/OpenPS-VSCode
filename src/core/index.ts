@@ -183,27 +183,43 @@ export class Index {
       else this.byFqn.set(key, filtered);
     }
 
+    const touchedAliases = new Map<string, Set<string>>();
     for (const al of prev.aliases) {
       const k = al.alias.toLowerCase();
-      const list = this.aliases.get(k);
-      if (list) {
-        const filtered = list.filter((a) => a.uri !== uri);
-        if (filtered.length === 0) this.aliases.delete(k);
-        else this.aliases.set(k, filtered);
+      const tk = al.target.toLowerCase();
+      let targets = touchedAliases.get(k);
+      if (!targets) {
+        targets = new Set<string>();
+        touchedAliases.set(k, targets);
       }
+      targets.add(tk);
       const ch = k.charAt(0);
       const aBucket = this.aliasesByChar.get(ch);
       if (aBucket) {
         aBucket.delete(al);
         if (aBucket.size === 0) this.aliasesByChar.delete(ch);
       }
-      const tk = al.target.toLowerCase();
-      const remaining = this.aliases.get(k);
-      if (!remaining || !remaining.some((a) => a.target.toLowerCase() === tk)) {
-        const tSet = this.aliasesByTarget.get(tk);
-        if (tSet) {
-          tSet.delete(k);
-          if (tSet.size === 0) this.aliasesByTarget.delete(tk);
+    }
+    for (const [k, targets] of touchedAliases) {
+      const list = this.aliases.get(k);
+      let remaining: AliasDecl[] | undefined;
+      if (list) {
+        const filtered = list.filter((a) => a.uri !== uri);
+        if (filtered.length === 0) {
+          this.aliases.delete(k);
+        } else {
+          this.aliases.set(k, filtered);
+          remaining = filtered;
+        }
+      }
+      const remainingTargets = remaining ? new Set(remaining.map((a) => a.target.toLowerCase())) : undefined;
+      for (const tk of targets) {
+        if (!remainingTargets || !remainingTargets.has(tk)) {
+          const tSet = this.aliasesByTarget.get(tk);
+          if (tSet) {
+            tSet.delete(k);
+            if (tSet.size === 0) this.aliasesByTarget.delete(tk);
+          }
         }
       }
     }

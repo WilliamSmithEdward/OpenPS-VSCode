@@ -113,6 +113,7 @@
   "PowerShell not found": "PowerShell not found",
   "Profile Current File": "Profile Current File",
   "Profile a runnable .ps1 script that imports or calls this module instead of profiling {0} directly.": "Profile a runnable .ps1 script that imports or calls this module instead of profiling {0} directly.",
+  "Profile file exceeds the 32 MB size limit.": "Profile file exceeds the 32 MB size limit.",
   "Profiles the active script and shows hot lines in the editor.": "Profiles the active script and shows hot lines in the editor.",
   "Profiling finished with no samples recorded ({0}).": "Profiling finished with no samples recorded ({0}).",
   "Profiling finished with no samples recorded.": "Profiling finished with no samples recorded.",
@@ -173,6 +174,7 @@
   "Update": "Update",
   "Update {0} PowerShell reference(s) for moved file?": "Update {0} PowerShell reference(s) for moved file?",
   "Updated FunctionsToExport with {0} function(s).": "Updated FunctionsToExport with {0} function(s).",
+  "Updating PowerShell file references...": "Updating PowerShell file references...",
   "Wildcard {0} = '*' slows module discovery. List exported items explicitly or use @().": "Wildcard {0} = '*' slows module discovery. List exported items explicitly or use @().",
   "Workspace": "Workspace",
   "Workspace is untrusted: saving PowerShell runtime selection to User settings instead.": "Workspace is untrusted: saving PowerShell runtime selection to User settings instead.",
@@ -183,5 +185,6 @@
   "{0} files, {1} symbols": "{0} files, {1} symbols",
   "{0} installed": "{0} installed",
   "{0} references": "{0} references",
-  "{0} subclasses": "{0} subclasses"
+  "{0} subclasses": "{0} subclasses",
+  "{0}+ references": "{0}+ references"
 }

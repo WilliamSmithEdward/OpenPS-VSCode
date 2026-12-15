@@ -6,8 +6,8 @@
  */
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
-import { rm, stat, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { access, open as fsOpen, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import { pathAt, walk, type AstNode, type FunctionDecl, type ParameterNode } from './core/ast';
@@ -16,6 +16,7 @@ import { counterpartTestBaseName, starterPesterSource } from './core/pester';
 import {
   checkRuntimeCompatibility,
   classifyRuntimePath,
+  decodeTextBuffer,
   escapePsSingle,
   findBestMatchingRuntime,
   formatRunCommand,
@@ -117,8 +118,45 @@ export function psFileOf(
 
 const activeProbeProcs = new Set<ChildProcess>();
 
+/** Returns true for Windows/POSIX UNC network paths (`\\host\share` or `//host/share`). */
+export function isUncPath(p: string): boolean {
+  return /^(?:\\\\|\/\/)/.test(p);
+}
+
+/** Validates a string[] VS Code setting at runtime so malformed JSON settings never throw TypeError. */
+export function readStringArraySetting(
+  cfg: vscode.WorkspaceConfiguration,
+  key: string,
+  fallback: readonly string[],
+): string[] {
+  const raw = cfg.get<unknown>(key);
+  if (!Array.isArray(raw)) return [...fallback];
+  return raw.filter((x): x is string => typeof x === 'string');
+}
+
+/** Reads a file through a single FileHandle with an explicit byte cap and BOM/UTF-16 decoding. */
+export async function readBoundedFileText(filePath: string, maxBytes: number): Promise<string | undefined> {
+  const fh = await fsOpen(filePath, 'r');
+  try {
+    const st = await fh.stat();
+    if (st.size > maxBytes) return undefined;
+    const buf = await fh.readFile();
+    if (buf.byteLength > maxBytes) return undefined;
+    return decodeTextBuffer(buf);
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Removes a temporary directory asynchronously with Windows EBUSY/EPERM retries. */
+export async function removeTempDirAsync(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 }).catch(() => undefined);
+}
+
 /** Terminates a spawned process and its descendant process tree across platforms. */
 export function killProcessTree(proc: ChildProcess): void {
+  // Never spawn taskkill / signal a PID that has already exited (prevents Windows PID reuse hazard)
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
   const pid = proc.pid;
   if (process.platform === 'win32') {
     if (typeof pid === 'number' && pid > 0) {
@@ -175,13 +213,13 @@ export function attachExitGrace(
   };
 }
 
-/** Best-effort synchronous temp-directory removal (for synchronous `dispose()`), with async retry if locked briefly. */
+/** Best-effort synchronous temp-directory removal (for synchronous `dispose()`), with async retries if locked briefly. */
 export function removeTempDirSync(dir: string): void {
   try {
     rmSync(dir, { recursive: true, force: true });
   } catch {
     const retry = setTimeout(() => {
-      void rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      void removeTempDirAsync(dir);
     }, 250);
     retry.unref();
   }
@@ -203,105 +241,144 @@ function probePwshVersion(executable: string): Promise<{ version: string; isPrev
 }
 
 let cachedRuntimes: PsRuntimeInfo[] | undefined;
+let runtimeCacheGen = 0;
+let inFlightDiscovery: Promise<PsRuntimeInfo[]> | undefined;
 
 export function invalidateRuntimeCache(): void {
   cachedRuntimes = undefined;
+  runtimeCacheGen++;
+  inFlightDiscovery = undefined;
 }
 
-/** Discovers all installed PowerShell runtimes (7+, Preview, Windows PowerShell 5.1) in parallel. */
+async function pathAccessible(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Discovers all installed PowerShell runtimes (7+, Preview, Windows PowerShell 5.1) asynchronously without blocking the event loop. */
 export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeInfo[]> {
   if (cachedRuntimes && !forceRefresh) return cachedRuntimes;
+  if (inFlightDiscovery && !forceRefresh) return inFlightDiscovery;
 
-  const seen = new Set<string>();
-  const seenReal = new Set<string>();
-  const candidates: string[] = [];
-  const addCandidate = (p: string) => {
-    const trimmed = p.trim();
-    if (!trimmed) return;
-    const k = trimmed.toLowerCase();
-    if (seen.has(k) || !existsSync(trimmed)) return;
-    seen.add(k);
-    let realKey = k;
-    try {
-      realKey = realpathSync(trimmed).toLowerCase();
-    } catch {
-      // Fall back to lexical path when symlink target cannot be resolved
+  const gen = runtimeCacheGen;
+  const run = (async (): Promise<PsRuntimeInfo[]> => {
+    const rawPaths: string[] = [];
+    const seenLex = new Set<string>();
+    const enqueuePath = (p: string) => {
+      const trimmed = p.trim();
+      if (!trimmed) return;
+      const k = trimmed.toLowerCase();
+      if (seenLex.has(k)) return;
+      seenLex.add(k);
+      rawPaths.push(trimmed);
+    };
+
+    const configuredRaw = vscode.workspace.isTrusted
+      ? vscode.workspace.getConfiguration('openps').get<string>('powershell.executable', '').trim()
+      : (vscode.workspace.getConfiguration('openps').inspect<string>('powershell.executable')?.globalValue?.trim() ?? '');
+    const configured = configuredRaw && (vscode.workspace.isTrusted || isAbsolute(configuredRaw)) ? configuredRaw : '';
+    if (configured) enqueuePath(configured);
+
+    for (const p of wellKnownRuntimePaths(process.platform, process.env)) {
+      enqueuePath(p);
     }
-    if (seenReal.has(realKey)) return;
-    seenReal.add(realKey);
-    candidates.push(trimmed);
-  };
 
-  const configuredRaw = vscode.workspace.isTrusted
-    ? vscode.workspace.getConfiguration('openps').get<string>('powershell.executable', '').trim()
-    : (vscode.workspace.getConfiguration('openps').inspect<string>('powershell.executable')?.globalValue?.trim() ?? '');
-  const configured = configuredRaw && (vscode.workspace.isTrusted || isAbsolute(configuredRaw)) ? configuredRaw : '';
-  if (configured) addCandidate(configured);
+    // Scan side-by-side PowerShell version folders asynchronously
+    const exeName = process.platform === 'win32' ? 'pwsh.exe' : 'pwsh';
+    await Promise.all(sideBySideSearchDirs(process.platform, process.env).map(async (parentDir) => {
+      if (isUncPath(parentDir)) return;
+      try {
+        const entries = await readdir(parentDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory() || entry.isSymbolicLink()) {
+            enqueuePath(join(parentDir, entry.name, exeName));
+          }
+        }
+      } catch {
+        // Ignore missing or unreadable parent directory
+      }
+    }));
 
-  for (const p of wellKnownRuntimePaths(process.platform, process.env)) {
-    addCandidate(p);
-  }
+    // Scan absolute, non-UNC PATH entries (skip relative entries to prevent CWD hijacking and UNC shares to avoid SMB stalls)
+    const pathEnv = process.env.PATH ?? process.env.Path ?? '';
+    const pathNames = process.platform === 'win32'
+      ? ['pwsh.exe', 'pwsh-preview.exe', 'pwsh-lts.exe', 'pwsh7.exe', 'powershell.exe']
+      : ['pwsh', 'pwsh-preview', 'pwsh-lts'];
+    for (const rawDir of pathEnv.split(delimiter)) {
+      const dir = rawDir.trim().replace(/^"+|"+$/g, '');
+      if (!dir || !isAbsolute(dir) || isUncPath(dir)) continue;
+      for (const bin of pathNames) {
+        enqueuePath(join(dir, bin));
+      }
+    }
 
-  // Scan side-by-side PowerShell version folders (e.g. Program Files\PowerShell\7.4, 7.5, 7-lts, /opt/microsoft/powershell/*)
-  const exeName = process.platform === 'win32' ? 'pwsh.exe' : 'pwsh';
-  for (const parentDir of sideBySideSearchDirs(process.platform, process.env)) {
-    try {
-      if (!existsSync(parentDir)) continue;
-      for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
-        if (entry.isDirectory() || entry.isSymbolicLink()) {
-          addCandidate(join(parentDir, entry.name, exeName));
+    // Check existence and resolve symlinks asynchronously in parallel
+    const resolvedCandidates = await Promise.all(rawPaths.map(async (p): Promise<{ exe: string; realKey: string } | undefined> => {
+      if (!(await pathAccessible(p))) return undefined;
+      let realKey = p.toLowerCase();
+      try {
+        realKey = (await realpath(p)).toLowerCase();
+      } catch {
+        // Fall back to lexical path when symlink target cannot be resolved
+      }
+      return { exe: p, realKey };
+    }));
+
+    const seenReal = new Set<string>();
+    const candidates: string[] = [];
+    for (const item of resolvedCandidates) {
+      if (!item || seenReal.has(item.realKey)) continue;
+      seenReal.add(item.realKey);
+      candidates.push(item.exe);
+    }
+
+    const configuredLower = configured.toLowerCase();
+    // Probe all discovered PowerShell Core executables concurrently; drop broken shims (e.g. non-functional AppExecutionAlias)
+    const probedList = await Promise.all(candidates.map(async (exe): Promise<PsRuntimeInfo | undefined> => {
+      const base = classifyRuntimePath(exe);
+      let version = base.version;
+      let isPreview = base.isPreview;
+      if (base.edition === 'Core') {
+        const probed = await probePwshVersion(exe);
+        if (probed) {
+          version = probed.version;
+          isPreview = probed.isPreview;
+        } else if (exe.toLowerCase() !== configuredLower) {
+          return undefined;
         }
       }
-    } catch {
-      // Ignore unreadable parent directory
+      const label = formatRuntimeLabel({ edition: base.edition, version, arch: base.arch, isPreview });
+      return {
+        id: exe.toLowerCase(),
+        label,
+        executable: exe,
+        edition: base.edition,
+        version,
+        arch: base.arch,
+        isPreview,
+        source: base.source,
+      };
+    }));
+
+    const runtimes = probedList.filter((r): r is PsRuntimeInfo => r !== undefined);
+    const preferred = vscode.workspace.getConfiguration('openps').get<'auto' | 'Core' | 'Desktop'>('powershell.edition', 'auto');
+    const sorted = sortRuntimes(runtimes, preferred);
+    if (runtimeCacheGen === gen) {
+      cachedRuntimes = sorted;
     }
+    return sorted;
+  })();
+
+  inFlightDiscovery = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightDiscovery === run) inFlightDiscovery = undefined;
   }
-
-  // Also scan absolute PATH entries for pwsh / pwsh-preview / pwsh-lts / powershell (skip relative entries to prevent CWD hijacking)
-  const pathEnv = process.env.PATH ?? process.env.Path ?? '';
-  const pathNames = process.platform === 'win32'
-    ? ['pwsh.exe', 'pwsh-preview.exe', 'pwsh-lts.exe', 'pwsh7.exe', 'powershell.exe']
-    : ['pwsh', 'pwsh-preview', 'pwsh-lts'];
-  for (const rawDir of pathEnv.split(delimiter)) {
-    const dir = rawDir.trim().replace(/^"+|"+$/g, '');
-    if (!dir || !isAbsolute(dir)) continue;
-    for (const bin of pathNames) {
-      addCandidate(join(dir, bin));
-    }
-  }
-
-  const configuredLower = configured.toLowerCase();
-  // Probe all discovered PowerShell Core executables concurrently; drop broken shims (e.g. non-functional AppExecutionAlias)
-  const probedList = await Promise.all(candidates.map(async (exe): Promise<PsRuntimeInfo | undefined> => {
-    const base = classifyRuntimePath(exe);
-    let version = base.version;
-    let isPreview = base.isPreview;
-    if (base.edition === 'Core') {
-      const probed = await probePwshVersion(exe);
-      if (probed) {
-        version = probed.version;
-        isPreview = probed.isPreview;
-      } else if (exe.toLowerCase() !== configuredLower) {
-        return undefined;
-      }
-    }
-    const label = formatRuntimeLabel({ edition: base.edition, version, arch: base.arch, isPreview });
-    return {
-      id: exe.toLowerCase(),
-      label,
-      executable: exe,
-      edition: base.edition,
-      version,
-      arch: base.arch,
-      isPreview,
-      source: base.source,
-    };
-  }));
-
-  const runtimes = probedList.filter((r): r is PsRuntimeInfo => r !== undefined);
-  const preferred = vscode.workspace.getConfiguration('openps').get<'auto' | 'Core' | 'Desktop'>('powershell.edition', 'auto');
-  cachedRuntimes = sortRuntimes(runtimes, preferred);
-  return cachedRuntimes;
 }
 
 /** Returns the active PowerShell executable path (respecting Workspace Trust and per-folder settings). */
@@ -318,7 +395,7 @@ export async function resolvePowerShellExecutable(scope?: vscode.Uri, forceRefre
     const cls = classifyRuntimePath(configured);
     let version = cls.version;
     let isPreview = cls.isPreview;
-    if (cls.edition === 'Core' && existsSync(configured)) {
+    if (cls.edition === 'Core' && (await pathAccessible(configured))) {
       const probed = await probePwshVersion(configured);
       if (probed) {
         version = probed.version;
@@ -671,7 +748,9 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     scopeUri?: vscode.Uri,
     overrideRuntime?: PsRuntimeInfo,
   ): Promise<{ terminal: vscode.Terminal; isNew: boolean; runtime: PsRuntimeInfo } | undefined> => {
+    if (disposed) return undefined;
     const rt = overrideRuntime ?? (await resolvePowerShellExecutable(scopeUri ?? activeFolder()?.uri));
+    if (disposed) return undefined;
     if (!rt) {
       await warnNoRuntime();
       return undefined;
@@ -1183,7 +1262,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     const curDir = dirname(uri.fsPath);
     for (const cand of candidates) {
       const sibling = join(curDir, cand);
-      if (existsSync(sibling)) {
+      if (await access(sibling).then(() => true, () => false)) {
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(sibling));
         await vscode.window.showTextDocument(doc);
         return;
@@ -1211,7 +1290,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   });
 
   const confirmOverwrite = async (filePath: string): Promise<boolean> => {
-    if (!existsSync(filePath)) return true;
+    if (!(await access(filePath).then(() => true, () => false))) return true;
     const overwrite = vscode.l10n.t('Overwrite');
     const ans = await vscode.window.showWarningMessage(
       vscode.l10n.t('{0} already exists. Overwrite it?', basename(filePath)),

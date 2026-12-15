@@ -904,7 +904,7 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
 
     // 6. Linear-time URL link trimming, CLIXML stripping, unicode escape version check, and large hashtable formatting
     const tLin = performance.now();
-    const urlDoc = parse('# https://example.com/' + '('.repeat(4000) + '\n');
+    const urlDoc = parse('# https://example.com/' + ')'.repeat(4000) + '\n');
     expect(documentLinks(urlDoc).length).toBe(1);
     expect(stripClixml('#< CLIXML\n' + '<S S="Error">'.repeat(2000))).toBeDefined();
     expect(versionErrors(parse(`"${'`u{'.repeat(2000)}"`), parsePsVersion('5.1'))).toBeDefined();
@@ -918,5 +918,122 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     idx.clear();
     expect(idx.files.size).toBe(0);
     expect(idx.symbolCount).toBe(0);
+  });
+
+  it('hardens Round-2 ReDoS, overlapping edits, empty symbols, hostile JSON, and O(N^2) hot paths', () => {
+    const t0 = performance.now();
+
+    // 1. Help comment multiline blank-line ReDoS eliminated in helpdoc and actions
+    const blankHelp = '<#\n' + '\n'.repeat(15_000) + 'hello\n#>\nfunction Get-BlankHelp { param($X) }';
+    const helpOpen = openDoc('file:///blank-help.ps1', blankHelp);
+    expect(findHelpComment(helpOpen.doc.comments, helpOpen.doc.text, helpOpen.doc.root.statements[0].start)).toBeDefined();
+    expect(parseHelpComment('<#\n' + '\n'.repeat(15_000) + '#>')).toBeUndefined();
+    expect(codeActions(helpOpen, { start: 0, end: 1 }, [], new Index())).toBeDefined();
+
+    // 2. Pester Expected: ReDoS eliminated and duplicate It names remain linear & unique
+    const evilXml = `<test-results><test-case name="T1" result="Failure"><failure><message>${'Expected: '.repeat(1500)}</message></failure></test-case></test-results>`;
+    const xmlRes = parsePesterXml(evilXml);
+    expect(xmlRes.length).toBe(1);
+    const dupPester = 'Describe "D" {\n' + 'It "same" { }\n'.repeat(1200) + '}';
+    const pesterNodes = discoverPesterTests(parse(dupPester, 'file:///dup.tests.ps1'));
+    const childIds = new Set(pesterNodes[0].children.map((c) => c.id));
+    expect(childIds.size).toBe(1200);
+
+    // 3. Nested `$r += ($r += $x)` never emits overlapping edits, and loop `$r +=` fixes are deduplicated
+    const nestedLoopSrc = 'function Test-Nested { $r = @(); foreach ($x in 1..3) { $r += ($r += $x) } }';
+    const nestedOpen = openDoc('file:///nested.ps1', nestedLoopSrc);
+    const nestedIdx = new Index();
+    nestedIdx.set(nestedOpen.info);
+    const nestedProblems = checkDoc(nestedOpen.doc, nestedIdx);
+    const nestedActs = codeActions(nestedOpen, { start: 0, end: nestedLoopSrc.length }, nestedProblems, nestedIdx);
+    expect(nestedActs.filter((a) => a.title.includes('List[object]'))).toEqual([]);
+
+    const manyLoopSrc = 'function Test-Many {\n$r = @()\nforeach ($x in 1..3) {\n' + '$r += $x\n'.repeat(250) + '}\n}';
+    const manyOpen = openDoc('file:///many.ps1', manyLoopSrc);
+    const manyIdx = new Index();
+    manyIdx.set(manyOpen.info);
+    const manyProblems = checkDoc(manyOpen.doc, manyIdx);
+    const manyActs = codeActions(manyOpen, { start: 0, end: manyLoopSrc.length }, manyProblems, manyIdx);
+    expect(manyActs.filter((a) => a.title.includes('List[object]')).length).toBe(1);
+
+    // 4. Malformed function without `{` never produces invalid out-of-bounds edits
+    const malformedFn = openDoc('file:///malformed.ps1', 'function Foo($a)');
+    const malformedActs = codeActions(malformedFn, { start: 0, end: 12 }, [], new Index());
+    expect(malformedActs.filter((a) => a.title.includes('advanced function'))).toEqual([]);
+
+    // 5. findFollowingFunction completion scan with huge whitespace + many functions stays O(N)
+    const wsFnSrc = '<# ' + ' '.repeat(20_000) + '#>\n$x = 1\n' + 'function Get-Fn { }\n'.repeat(500);
+    const wsOpen = openDoc('file:///wsfn.ps1', wsFnSrc);
+    const wsSvc = new Service(new Index());
+    const tComp = performance.now();
+    wsSvc.complete(wsOpen, 3);
+    expect(performance.now() - tComp).toBeLessThan(150);
+
+    // 6. Empty-named variables/properties (`${}`) are never emitted into symbols
+    const emptySymOpen = openDoc('file:///empty-sym.ps1', '${} = 1\nclass C { ${} }\n');
+    expect(emptySymOpen.info.symbols.every((s) => s.name.length > 0)).toBe(true);
+
+    // 7. Malformed empty-authority URLs and overly long URLs are rejected by documentLinks
+    const badUrlDoc = parse(`# https:////broken\n# https://example.com/${'a'.repeat(3000)}\n# https://example.com/ok\n`);
+    const links = documentLinks(badUrlDoc);
+    expect(links.map((l) => l.target)).toEqual(['https://example.com/ok']);
+
+    // 8. Hostile `{ toString: 1 }` payloads never throw TypeError in PSScriptAnalyzer or Profiler parsers
+    expect(() => parseScriptAnalyzerJson(JSON.stringify([{
+      RuleName: { toString: 1 },
+      Message: { toString: 1 },
+      Severity: { toString: 1 },
+      Line: 1,
+      Column: 1,
+      SuggestedCorrections: [{ Description: { toString: 1 }, Text: { toString: 1 } }],
+    }]))).not.toThrow();
+    expect(() => parseProfileJson(JSON.stringify({
+      version: 1,
+      totalUs: 10,
+      functions: [{ name: { toString: 1 }, file: { toString: 1 }, line: 1, calls: 1, selfUs: 10, totalUs: 10, callers: [{ name: { toString: 1 } }] }],
+    }))).not.toThrow();
+    expect(() => parseProfileJson(JSON.stringify({
+      shared: { frames: [{ name: { toString: 1 }, file: { toString: 1 }, line: 1 }] },
+      profiles: [{ type: 'sampled', unit: { toString: 1 }, samples: [[0]], weights: [5] }],
+    }))).not.toThrow();
+
+    // 9. formatOnTypeLine skips tooDeep documents and caps indentation depth
+    const deepIndentDoc = parse('{'.repeat(5000) + '\n$x');
+    expect(formatOnTypeLine(deepIndentDoc, 1, { tabSize: 4, insertSpaces: true })).toBeUndefined();
+    const wideIndentDoc = parse('{'.repeat(100) + '\n$x');
+    const wideEdit = formatOnTypeLine(wideIndentDoc, 1, { tabSize: 4, insertSpaces: true });
+    expect(wideEdit?.newText.length ?? 0).toBeLessThanOrEqual(64 * 4);
+
+    // 10. Suppression lookup (binary search) + Levenshtein verb short-circuit + duplicate alias re-index + manifest RequiredModules
+    const supSrc = Array.from({ length: 400 }, (_, i) => (
+      `[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingCmdletAliases', '')]\nfunction Get-Sup${i} { gci }`
+    )).join('\n') + '\nfunction ' + 'A'.repeat(200) + '-Thing {}';
+    const supOpen = openDoc('file:///sup.ps1', supSrc);
+    const supIdx = new Index();
+    supIdx.set(supOpen.info);
+    expect(checkDoc(supOpen.doc, supIdx).filter((p) => p.code === 'alias-usage')).toEqual([]);
+
+    const dupAliasSrc = 'function Get-Item {}\n' + Array.from({ length: 800 }, () => `Set-Alias -Name mydup -Value Get-Item`).join('\n');
+    const dupAliasOpen = openDoc('file:///dupalias.ps1', dupAliasSrc);
+    const dupIdx = new Index();
+    dupIdx.set(dupAliasOpen.info);
+    dupIdx.set(dupAliasOpen.info);
+    expect(dupIdx.resolveCommand('mydup')?.sym.name).toBe('Get-Item');
+
+    const bigManifestSrc = `@{\nRootModule = 'Big.psm1'\nRequiredModules = @(\n${Array.from({ length: 400 }, (_, i) => `'Mod${i}'`).join(',\n')}\n)\n}`;
+    const bigManifest = parseManifestDoc(parse(bigManifestSrc, 'file:///Big.psd1'), 'Big.psd1');
+    expect(bigManifest?.requiredModules.length).toBe(400);
+
+    // 11. DAP & Profiler PowerShell bootstrap hardening checks
+    const dapBoot = buildDebugBootstrap({ port: 9999, token: 'tok', scriptPath: 'a.ps1', breakpoints: [] });
+    expect(dapBoot).toContain('Pump-OpenPsSocket');
+    expect(dapBoot).toContain('Read-OpenPsLine');
+    expect(dapBoot).toContain('Emit-OpenPsStreamBatch');
+    expect(dapBoot).toContain('4096');
+    const profBoot = buildProfileBootstrap('a.ps1', 'out.json', [1]);
+    expect(profBoot).toContain('4000');
+    expect(profBoot).toContain('-Compress');
+
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });

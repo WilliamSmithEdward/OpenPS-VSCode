@@ -38,6 +38,12 @@ function mapPssaSeverity(raw: unknown): 'error' | 'warning' | 'information' {
   return 'information';
 }
 
+function safeStr(v: unknown, fallback = ''): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return fallback;
+}
+
 /** Parses `Invoke-ScriptAnalyzer ... | ConvertTo-Json -Depth 4` output. */
 export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): ExternalDiagnostic[] {
   const clean = jsonText.charCodeAt(0) === 0xfeff ? jsonText.slice(1) : jsonText;
@@ -54,7 +60,7 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
   for (const item of records) {
     if (!item || typeof item !== 'object') continue;
     const r = item as Record<string, unknown>;
-    const message = String(r.Message ?? '').trim();
+    const message = safeStr(r.Message).trim();
     if (!message) continue;
     const ext = r.Extent && typeof r.Extent === 'object' ? (r.Extent as Record<string, unknown>) : undefined;
     const startLine = Math.max(0, (Number(ext?.StartLineNumber ?? r.Line ?? 1) || 1) - 1);
@@ -68,6 +74,7 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
       : r.SuggestedCorrections && typeof r.SuggestedCorrections === 'object'
         ? [r.SuggestedCorrections]
         : [];
+    const ruleName = safeStr(r.RuleName, 'PSScriptAnalyzer') || 'PSScriptAnalyzer';
     const corrections: ExternalCorrection[] = [];
     for (const c of rawCorrections) {
       if (!c || typeof c !== 'object') continue;
@@ -82,8 +89,8 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
         startColumn: cStartCol,
         endLine: cEndLine,
         endColumn: cEndCol,
-        text: String(cr.Text ?? ''),
-        description: String(cr.Description ?? `Fix ${String(r.RuleName ?? 'PSScriptAnalyzer')}`).trim(),
+        text: safeStr(cr.Text),
+        description: safeStr(cr.Description, `Fix ${ruleName}`).trim() || `Fix ${ruleName}`,
       });
     }
 
@@ -96,7 +103,7 @@ export function parseScriptAnalyzerJson(jsonText: string, fallbackFile = ''): Ex
       endLine,
       endColumn: endCol,
       severity: mapPssaSeverity(r.Severity),
-      code: String(r.RuleName ?? 'PSScriptAnalyzer'),
+      code: ruleName,
       message,
       source: 'PSScriptAnalyzer',
       corrections: corrections.length > 0 ? corrections : undefined,

@@ -351,7 +351,7 @@ export function documentLinks(doc: ScriptDoc): DocLink[] {
         }
       }
       const url = end === m[0].length ? m[0] : m[0].slice(0, end);
-      if (!url) continue;
+      if (!url || url.length > 2048 || /^https?:\/\/\//i.test(url)) continue;
       out.push({
         start: c.start + m.index,
         end: c.start + m.index + url.length,

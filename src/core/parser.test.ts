@@ -451,4 +451,35 @@ describe('PowerShell lexer and parser', () => {
     }
     expect(performance.now() - t0).toBeLessThan(2000);
   });
+
+  it('avoids exponential attribute backtracking, quadratic type/generic lookahead, and deep pathAt truncation', () => {
+    const t0 = performance.now();
+    const cases = [
+      '[A({ '.repeat(22) + '1' + ' })] param = 1'.repeat(22),
+      '[A({ '.repeat(22) + '1' + ' } x)] class C {}'.repeat(22),
+      '[A({ '.repeat(22) + '1' + ' } x)] param()'.repeat(22),
+      'switch ($x) { ' + '[ '.repeat(4000) + '] '.repeat(4000) + '}',
+      '$x.M['.repeat(600) + 'int' + ']'.repeat(600),
+    ];
+    for (const src of cases) {
+      const doc = parse(src);
+      expect(doc.root.kind).toBe('ScriptBlock');
+    }
+    expect(performance.now() - t0).toBeLessThan(1000);
+
+    // Legitimate leading attributes and generic method calls continue to parse cleanly
+    const valid = [
+      '[CmdletBinding()]\nparam([string]$Name)\n$Name',
+      '[Obsolete()]\nclass MyClass { [int]$X }',
+      '[ValidateNotNull()]$x = 1',
+      '$list.ConvertAll[string]({ "$_" })',
+    ].join('\n');
+    const validDoc = parse(valid);
+    expect(validDoc.errors).toEqual([]);
+
+    // Iterative binary chain deeper than 512 reaches leaf VarExpr at offset 0
+    const deepChain = parse('$a' + ' + 1'.repeat(700));
+    const path = pathAt(deepChain.root, 0);
+    expect(path[path.length - 1]?.kind).toBe('VarExpr');
+  });
 });

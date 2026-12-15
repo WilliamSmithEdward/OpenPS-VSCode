@@ -5,7 +5,7 @@
  * `openps.scriptAnalyzer.command`.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
@@ -16,6 +16,8 @@ import { activeFolder, attachExitGrace, killProcessTree, psFileOf, resolvePowerS
 import { isUnderDir } from './workspace';
 
 const MAX_PSSA_STDOUT_BYTES = 16 * 1024 * 1024;
+const MAX_CORRECTIONS_FILES = 500;
+const MAX_CONCURRENT_PSSA = 2;
 
 // Uses raw standard streams directly instead of `[Console]::InputEncoding`/`[Console]::In`
 // so UTF-8 works reliably in consoleless GUI host processes on Windows PowerShell 5.1 and 7+.
@@ -27,14 +29,23 @@ export interface ToolsController {
   getCorrections(uri: vscode.Uri, range: vscode.Range): ExternalCorrection[];
 }
 
-function findPssaSettingsFile(startPath?: string, folder?: vscode.WorkspaceFolder): string | undefined {
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findPssaSettingsFile(startPath?: string, folder?: vscode.WorkspaceFolder): Promise<string | undefined> {
   const rootPath = folder?.uri.fsPath ? resolve(folder.uri.fsPath) : undefined;
   if (startPath) {
     let dir = resolve(startPath);
     for (let depth = 0; depth < 16; depth++) {
       for (const rel of ['PSScriptAnalyzerSettings.psd1', '.vscode/PSScriptAnalyzerSettings.psd1']) {
         const full = join(dir, rel);
-        if (existsSync(full)) return full;
+        if (await pathExistsAsync(full)) return full;
       }
       if (rootPath && dir.toLowerCase() === rootPath.toLowerCase()) break;
       const parent = dirname(dir);
@@ -46,7 +57,7 @@ function findPssaSettingsFile(startPath?: string, folder?: vscode.WorkspaceFolde
   if (rootPath) {
     for (const rel of ['PSScriptAnalyzerSettings.psd1', '.vscode/PSScriptAnalyzerSettings.psd1']) {
       const full = join(rootPath, rel);
-      if (existsSync(full)) return full;
+      if (await pathExistsAsync(full)) return full;
     }
   }
   return undefined;
@@ -56,9 +67,43 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
   const collection = vscode.languages.createDiagnosticCollection('openps-pssa');
   const correctionsByFile = new Map<string, ExternalCorrection[]>();
   const running = new Set<string>();
-  const pendingReruns = new Map<string, { folder?: vscode.WorkspaceFolder; interactive: boolean }>();
+  const pendingReruns = new Map<string, { targetPath: string; folder?: vscode.WorkspaceFolder; interactive: boolean }>();
   const activeProcs = new Set<ChildProcess>();
+  const activeTimers = new Set<NodeJS.Timeout>();
+  let pssaActive = 0;
+  const pssaQueue: Array<() => void> = [];
   let disposed = false;
+
+  const withPssaSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (disposed) return fn();
+    if (pssaActive >= MAX_CONCURRENT_PSSA) {
+      await new Promise<void>((res) => pssaQueue.push(res));
+      if (disposed) return fn();
+    } else {
+      pssaActive++;
+    }
+    try {
+      return await fn();
+    } finally {
+      if (disposed) {
+        pssaActive = Math.max(0, pssaActive - 1);
+      } else {
+        const next = pssaQueue.shift();
+        if (next) next();
+        else pssaActive--;
+      }
+    }
+  };
+
+  const setCorrections = (normFile: string, items: ExternalCorrection[]) => {
+    if (correctionsByFile.has(normFile)) {
+      correctionsByFile.delete(normFile);
+    } else if (correctionsByFile.size >= MAX_CORRECTIONS_FILES) {
+      const oldest = correctionsByFile.keys().next().value;
+      if (oldest !== undefined) correctionsByFile.delete(oldest);
+    }
+    correctionsByFile.set(normFile, items);
+  };
 
   const clearUnderPath = (targetPath: string) => {
     const normTarget = resolve(targetPath);
@@ -67,10 +112,12 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       if (uri.scheme !== 'file') return;
       if (isUnderDir(uri.fsPath, normTarget)) {
         toDelete.push(uri);
-        correctionsByFile.delete(resolve(uri.fsPath).toLowerCase());
       }
     });
     for (const u of toDelete) collection.delete(u);
+    for (const k of [...correctionsByFile.keys()]) {
+      if (isUnderDir(k, normTarget)) correctionsByFile.delete(k);
+    }
   };
 
   const getCorrections = (uri: vscode.Uri, range: vscode.Range): ExternalCorrection[] => {
@@ -85,33 +132,39 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
 
   const runScriptAnalyzer = async (targetPath: string, folder?: vscode.WorkspaceFolder, interactive = false): Promise<void> => {
     if (disposed || !vscode.workspace.isTrusted) return;
-    if (running.has(targetPath)) {
-      pendingReruns.set(targetPath, { folder, interactive: interactive || Boolean(pendingReruns.get(targetPath)?.interactive) });
+    const runKey = resolve(targetPath).toLowerCase();
+    if (running.has(runKey)) {
+      pendingReruns.set(runKey, {
+        targetPath,
+        folder,
+        interactive: interactive || Boolean(pendingReruns.get(runKey)?.interactive),
+      });
       return;
     }
-    const rt = await resolvePowerShellExecutable(folder?.uri);
-    if (disposed) return;
-    if (!rt) {
-      if (interactive) {
-        void vscode.window.showErrorMessage(vscode.l10n.t('No PowerShell runtime found. Configure openps.powershell.executable.'));
-      }
-      return;
-    }
-
-    const customCmd = vscode.workspace.getConfiguration('openps', folder?.uri).get<string>('scriptAnalyzer.command', '').trim();
-    const invokeCmd = customCmd || 'Invoke-ScriptAnalyzer';
-    const isFileTarget = /\.(?:ps1|psm1|psd1)$/i.test(targetPath);
-    const settingsFile = findPssaSettingsFile(isFileTarget ? dirname(targetPath) : targetPath, folder);
-    const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
-
-    // Snapshot open document versions so stale corrections are not stored if the user edits mid-run
-    const openDocVersions = new Map<string, number>();
-    for (const d of vscode.workspace.textDocuments) {
-      if (d.uri.scheme === 'file') openDocVersions.set(resolve(d.uri.fsPath).toLowerCase(), d.version);
-    }
-
-    running.add(targetPath);
+    running.add(runKey);
     try {
+      const rt = await resolvePowerShellExecutable(folder?.uri);
+      if (disposed) return;
+      if (!rt) {
+        if (interactive) {
+          void vscode.window.showErrorMessage(vscode.l10n.t('No PowerShell runtime found. Configure openps.powershell.executable.'));
+        }
+        return;
+      }
+
+      const customCmd = vscode.workspace.getConfiguration('openps', folder?.uri).get<string>('scriptAnalyzer.command', '').trim();
+      const invokeCmd = customCmd || 'Invoke-ScriptAnalyzer';
+      const isFileTarget = /\.(?:ps1|psm1|psd1)$/i.test(targetPath);
+      const settingsFile = await findPssaSettingsFile(isFileTarget ? dirname(targetPath) : targetPath, folder);
+      if (disposed) return;
+      const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
+
+      // Snapshot open document versions right before running so stale corrections are never stored if edited mid-run
+      const openDocVersions = new Map<string, number>();
+      for (const d of vscode.workspace.textDocuments) {
+        if (d.uri.scheme === 'file') openDocVersions.set(resolve(d.uri.fsPath).toLowerCase(), d.version);
+      }
+
       const escaped = escapePsSingle(targetPath);
       const safePathExpr = `([System.Management.Automation.WildcardPattern]::Escape('${escaped}'))`;
       const writeJson = `$__w = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $OutputEncoding); $__w.Write([string]$__json); $__w.Flush()`;
@@ -121,7 +174,7 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       const psCmd = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; $__res = @(${invokeStmt}); $__json = if ($__res.Count -eq 0) { '[]' } else { ($__res | ConvertTo-Json -Depth 5 -Compress) }; ${writeJson} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
       const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
 
-      const result = await new Promise<{ stdout: string; code: number | null; timedOut: boolean; overflowed: boolean }>((resolveOut) => {
+      const result = await withPssaSlot(() => new Promise<{ stdout: string; code: number | null; timedOut: boolean; overflowed: boolean }>((resolveOut) => {
         if (disposed) {
           resolveOut({ stdout: '', code: -1, timedOut: false, overflowed: false });
           return;
@@ -140,14 +193,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         });
         activeProcs.add(proc);
         const timer = setTimeout(() => {
+          activeTimers.delete(timer);
           timedOut = true;
           killProcessTree(proc);
         }, 30_000);
+        timer.unref();
+        activeTimers.add(timer);
         let clearGrace: (() => void) | undefined;
         const finish = (code: number | null) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          activeTimers.delete(timer);
           clearGrace?.();
           activeProcs.delete(proc);
           proc.stdout?.removeAllListeners('data');
@@ -170,7 +227,7 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         proc.stderr?.resume();
         proc.on('close', (code) => finish(code));
         proc.on('error', () => finish(-1));
-      });
+      }));
 
       if (disposed) return;
 
@@ -195,7 +252,12 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
 
       const baseDir = folder?.uri.fsPath ?? (isFileTarget ? dirname(targetPath) : targetPath);
       const items = parseScriptAnalyzerJson(result.stdout, targetPath);
+      const curDocsByPath = new Map<string, vscode.TextDocument>();
+      for (const td of vscode.workspace.textDocuments) {
+        if (td.uri.scheme === 'file') curDocsByPath.set(resolve(td.uri.fsPath).toLowerCase(), td);
+      }
       const byFile = new Map<string, vscode.Diagnostic[]>();
+      const pendingCorrections = new Map<string, ExternalCorrection[]>();
       for (const item of items) {
         const rawFile = item.file || targetPath;
         const fileKey = isAbsolute(rawFile) ? rawFile : resolve(baseDir, rawFile);
@@ -224,14 +286,19 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
 
         if (item.corrections && item.corrections.length > 0) {
           const normFile = resolve(fileKey).toLowerCase();
-          const curDoc = vscode.workspace.textDocuments.find((td) => td.uri.scheme === 'file' && resolve(td.uri.fsPath).toLowerCase() === normFile);
+          const curDoc = curDocsByPath.get(normFile);
           const snapVer = openDocVersions.get(normFile);
-          if (!curDoc || snapVer === undefined || curDoc.version === snapVer) {
-            const cList = correctionsByFile.get(normFile);
+          // Reject stale corrections if the file is open and was opened or edited mid-run
+          if (!curDoc || (snapVer !== undefined && curDoc.version === snapVer)) {
+            const cList = pendingCorrections.get(normFile);
             if (cList) cList.push(...item.corrections);
-            else correctionsByFile.set(normFile, [...item.corrections]);
+            else pendingCorrections.set(normFile, [...item.corrections]);
           }
         }
+      }
+
+      for (const [normFile, cList] of pendingCorrections) {
+        setCorrections(normFile, cList);
       }
 
       for (const [file, diags] of byFile) {
@@ -244,13 +311,13 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
         );
       }
     } catch (err) {
-      log.warn(`PSScriptAnalyzer failed: ${String(err)}`);
+      if (!disposed) log.warn(`PSScriptAnalyzer failed: ${String(err)}`);
     } finally {
-      running.delete(targetPath);
-      const next = disposed ? undefined : pendingReruns.get(targetPath);
+      running.delete(runKey);
+      const next = disposed ? undefined : pendingReruns.get(runKey);
       if (next) {
-        pendingReruns.delete(targetPath);
-        void runScriptAnalyzer(targetPath, next.folder, next.interactive);
+        pendingReruns.delete(runKey);
+        void runScriptAnalyzer(next.targetPath, next.folder, next.interactive);
       }
     }
   };
@@ -267,7 +334,8 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
     const maxFormatBytes = Math.max(Buffer.byteLength(original, 'utf8') * 4, 8 * 1024 * 1024);
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
     const startDir = document.uri.scheme === 'file' ? dirname(document.uri.fsPath) : folder?.uri.fsPath;
-    const settingsFile = findPssaSettingsFile(startDir, folder);
+    const settingsFile = await findPssaSettingsFile(startDir, folder);
+    if (disposed || token?.isCancellationRequested) return undefined;
     const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
     const psCmd = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; $__sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $OutputEncoding); $raw = $__sr.ReadToEnd(); if (-not (Get-Command Invoke-Formatter -ErrorAction SilentlyContinue)) { exit 42 }; $fmt = Invoke-Formatter -ScriptDefinition $raw${settingsArg}; if ($null -eq $fmt) { exit 1 }; $__sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $OutputEncoding); $__sw.Write([string]$fmt); $__sw.Flush() } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
@@ -290,12 +358,18 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
       });
       activeProcs.add(proc);
       const cancelSub = token?.onCancellationRequested(() => killProcessTree(proc));
-      const timer = setTimeout(() => killProcessTree(proc), 15_000);
+      const timer = setTimeout(() => {
+        activeTimers.delete(timer);
+        killProcessTree(proc);
+      }, 15_000);
+      timer.unref();
+      activeTimers.add(timer);
       let clearGrace: (() => void) | undefined;
       const finish = (val: string | undefined) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        activeTimers.delete(timer);
         clearGrace?.();
         cancelSub?.dispose();
         activeProcs.delete(proc);
@@ -406,6 +480,10 @@ export function registerTools(log: vscode.LogOutputChannel): ToolsController {
 
   const killActive = new vscode.Disposable(() => {
     disposed = true;
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
+    const waiters = pssaQueue.splice(0);
+    for (const wake of waiters) wake();
     pendingReruns.clear();
     correctionsByFile.clear();
     for (const proc of activeProcs) killProcessTree(proc);

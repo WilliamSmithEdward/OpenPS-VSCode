@@ -642,6 +642,7 @@ export function formatOnTypeLine(
   const trimmed = lineBody.trim();
   if (!trimmed) return undefined;
 
+  if (doc.tooDeep) return undefined;
   if (isOffsetInsideMultilineLiteralOrBlockComment(doc, lineStart)) return undefined;
 
   let depth = 0;
@@ -682,9 +683,10 @@ export function formatOnTypeLine(
     && leadClose === 0
     && lineEndsWithContinuation(text.slice(prevLineStart, prevLineEnd), prevLineStart, lastTokOnPrevLine, doc.comments);
 
-  const tabSize = opts.tabSize ?? 4;
+  const tabSize = Math.min(16, Math.max(1, opts.tabSize ?? 4));
   const unit = opts.insertSpaces === false ? '\t' : ' '.repeat(tabSize);
-  const desiredIndent = unit.repeat(Math.max(0, depth - leadClose) + (prevContinued ? 1 : 0));
+  const indentLevels = Math.min(64, Math.max(0, depth - leadClose) + (prevContinued ? 1 : 0));
+  const desiredIndent = unit.repeat(indentLevels);
   const currentIndentMatch = /^[ \t]*/.exec(lineBody);
   const currentIndent = currentIndentMatch ? currentIndentMatch[0] : '';
   if (currentIndent === desiredIndent) return undefined;

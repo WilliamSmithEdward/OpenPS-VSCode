@@ -47,6 +47,12 @@ export function parseProfileJson(text: string): ProfileData | undefined {
   const obj = raw as Record<string, unknown>;
 
   // Format 1: OpenPS JSON profile `{ functions: [...] }` (handles PS 5.1 single-object serialization defensively)
+  const safeStr = (v: unknown, fallback = ''): string => {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    return fallback;
+  };
+
   if (obj.functions !== undefined && obj.functions !== null && typeof obj.functions === 'object') {
     const rawFuncs = Array.isArray(obj.functions) ? obj.functions : [obj.functions];
     const functions: ProfileFunction[] = [];
@@ -65,14 +71,14 @@ export function parseProfileJson(text: string): ProfileData | undefined {
       const callers: ProfileCaller[] = rawCallers
         .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
         .map((c) => ({
-          name: String(c.name ?? ''),
-          file: String(c.file ?? ''),
+          name: safeStr(c.name),
+          file: safeStr(c.file),
           line: Number(c.line ?? 0) || 0,
           calls: Number(c.calls ?? 1) || 1,
         }));
       functions.push({
-        name: String(f.name ?? '(script)'),
-        file: String(f.file ?? ''),
+        name: safeStr(f.name, '(script)') || '(script)',
+        file: safeStr(f.file),
         line: Number(f.line ?? 0) || 0,
         calls: Number(f.calls ?? 1) || 1,
         selfUs,
@@ -87,12 +93,20 @@ export function parseProfileJson(text: string): ProfileData | undefined {
   if (obj.shared && typeof obj.shared === 'object' && Array.isArray(obj.profiles)) {
     const rawFrames = (obj.shared as { frames?: unknown }).frames;
     const frames: Array<{ name?: string; file?: string; line?: number }> = Array.isArray(rawFrames)
-      ? rawFrames.map((f) => (f && typeof f === 'object' ? (f as { name?: string; file?: string; line?: number }) : {}))
+      ? rawFrames.map((f) => {
+          if (!f || typeof f !== 'object') return {};
+          const rec = f as Record<string, unknown>;
+          return {
+            name: safeStr(rec.name) || undefined,
+            file: safeStr(rec.file) || undefined,
+            line: Number(rec.line ?? 0) || 0,
+          };
+        })
       : [];
     const firstRaw = obj.profiles[0];
     if (!firstRaw || typeof firstRaw !== 'object') return undefined;
     const first = firstRaw as Record<string, unknown>;
-    const unit = String(first.unit ?? 'microseconds');
+    const unit = safeStr(first.unit, 'microseconds');
     const factor = unit === 'nanoseconds' ? 0.001 : unit === 'milliseconds' ? 1000 : unit === 'seconds' ? 1_000_000 : 1;
 
     const byKey = new Map<string, ProfileFunction>();
@@ -241,6 +255,7 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `function __OpenPsEnsure([string]$file, [int]$line, [string]$cmd) {`,
     `    $k = "$file\`:$line\`:$cmd"`,
     `    if (-not $__openps_stats.ContainsKey($k)) {`,
+    `        if ($__openps_stats.Count -ge 4000) { return $null }`,
     `        $__openps_stats[$k] = [ordered]@{ name = $cmd; file = $file; line = $line; calls = 0; selfUs = 0.0; inclusiveUs = 0.0; callers = @() }`,
     `        $__openps_callers[$k] = @{}`,
     `    }`,
@@ -271,7 +286,8 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `            $fr = $raw[$i]`,
     `            if (-not $fr.ScriptName) { continue }`,
     `            $cname = if ($fr.FunctionName) { [string]$fr.FunctionName } else { '(script)' }`,
-    `            $stackKeys.Add((__OpenPsEnsure ([string]$fr.ScriptName) ([int]$fr.ScriptLineNumber) $cname))`,
+    `            $ek = __OpenPsEnsure ([string]$fr.ScriptName) ([int]$fr.ScriptLineNumber) $cname`,
+    `            if ($null -ne $ek) { $stackKeys.Add($ek) }`,
     `            if ($stackKeys.Count -eq 2) { $parentFrame = $fr }`,
     `        }`,
     `        if ($stackKeys.Count -eq 0) { $__openps_state.lastKey = $null; $__openps_state.lastStack = @(); $__openps_state.lastUs = $nowUs; return }`,
@@ -281,10 +297,10 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `            $pName = if ($parentFrame.FunctionName) { [string]$parentFrame.FunctionName } else { '(script)' }`,
     `            $pKey = "$($parentFrame.ScriptName):$($parentFrame.ScriptLineNumber):$pName"`,
     `            $cm = $__openps_callers[$topKey]`,
-    `            if (-not $cm.ContainsKey($pKey)) {`,
+    `            if (-not $cm.ContainsKey($pKey) -and $cm.Count -lt 64) {`,
     `                $cm[$pKey] = @{ name = $pName; file = [string]$parentFrame.ScriptName; line = [int]$parentFrame.ScriptLineNumber; calls = 0 }`,
     `            }`,
-    `            $cm[$pKey].calls++`,
+    `            if ($cm.ContainsKey($pKey)) { $cm[$pKey].calls++ }`,
     `        }`,
     `        $__openps_state.lastKey = $topKey`,
     `        $__openps_state.lastStack = $stackKeys.ToArray()`,
@@ -304,7 +320,7 @@ export function buildProfileBootstrap(scriptPath: string, outputPath: string, li
     `    foreach ($k in @($__openps_stats.Keys)) {`,
     `        $__openps_stats[$k].callers = @($__openps_callers[$k].Values)`,
     `    }`,
-    `    $__json = @{ functions = @($__openps_stats.Values) } | ConvertTo-Json -Depth 6`,
+    `    $__json = @{ functions = @($__openps_stats.Values) } | ConvertTo-Json -Depth 6 -Compress`,
     `    [System.IO.File]::WriteAllText('${escOut}', $__json, [System.Text.UTF8Encoding]::new($false))`,
     `}`,
   ].join('\n');

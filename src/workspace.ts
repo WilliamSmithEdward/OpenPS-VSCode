@@ -76,6 +76,7 @@ export class Workspace implements vscode.Disposable {
   private readonly words = new Map<string, WordFilter>();
   private readonly lineStartsCache = new WeakMap<OpenDoc, number[]>();
   private readonly reads = new Map<string, number>();
+  private readSeq = 0;
   private readonly indexedParentDirs = new Map<string, number>();
   private readonly pendingWatcherUris = new Map<string, vscode.Uri>();
   private readonly pendingFolderStats = new Set<string>();
@@ -140,7 +141,7 @@ export class Workspace implements vscode.Disposable {
       psWatcher.onDidDelete((u) => {
         const key = u.toString();
         this.pendingWatcherUris.delete(key);
-        if (!this.stubs.has(key)) this.removeUri(key, true);
+        if (!this.isStubUri(u)) this.removeUri(key, true);
       }),
       folderWatcher.onDidCreate((u) => {
         if (PS_EXT_RE.test(u.fsPath) || this.isExcluded(u.fsPath, true)) return;
@@ -159,21 +160,19 @@ export class Workspace implements vscode.Disposable {
         void this.scan().catch(() => undefined);
       }),
       vscode.workspace.onDidOpenTextDocument((d) => {
-        const key = d.uri.toString();
-        if (d.languageId === 'powershell' && isIndexableUri(d.uri) && !this.stubs.has(key)) {
+        if (d.languageId === 'powershell' && isIndexableUri(d.uri) && !this.isStubUri(d.uri)) {
           this.parseOpen(d);
         }
       }),
       vscode.workspace.onDidChangeTextDocument((e) => {
         if (e.contentChanges.length === 0) return;
-        const key = e.document.uri.toString();
-        if (e.document.languageId === 'powershell' && isIndexableUri(e.document.uri) && !this.stubs.has(key)) {
-          this.staleUris.add(key);
+        if (e.document.languageId === 'powershell' && isIndexableUri(e.document.uri) && !this.isStubUri(e.document.uri)) {
+          this.staleUris.add(e.document.uri.toString());
         }
       }),
       vscode.workspace.onDidCloseTextDocument((d) => {
         const key = d.uri.toString();
-        if (this.stubs.has(key)) return;
+        if (this.isStubUri(d.uri)) return;
         const wasTracked = this.openDocsMap.has(key) || this.index.files.has(key) || this.index.manifests.has(key);
         this.openDocsMap.delete(key);
         this.staleUris.delete(key);
@@ -211,22 +210,50 @@ export class Workspace implements vscode.Disposable {
     return this.isExcluded(fsPath);
   }
 
+  /** Pre-resolved exclude regexes for a directory (avoids per-entry getConfiguration calls in Module Explorer). */
+  excludeMatcherForDir(dirPath: string): (fsPath: string) => boolean {
+    const regexes = this.excludeRegexesFor(vscode.Uri.file(dirPath));
+    return (fsPath: string) => {
+      if (matchesAny(fsPath, regexes)) return true;
+      const rel = vscode.workspace.asRelativePath(fsPath, false);
+      return rel !== fsPath && matchesAny(rel, regexes);
+    };
+  }
+
+  /** Safe brace-free exclude glob suitable for `vscode.workspace.findFiles`. */
+  findFilesExcludeGlob(): string | undefined {
+    const safeExcludes = this.excludePatterns.filter((p) => !p.includes('{') && !p.includes('}'));
+    if (safeExcludes.length === 1) return safeExcludes[0];
+    if (safeExcludes.length > 1) return `{${safeExcludes.join(',')}}`;
+    return undefined;
+  }
+
+  /** Deterministic check for bundled stubs even before `loadStubs()` finishes (prevents restored stub tabs leaking). */
+  private isStubUri(uri: vscode.Uri): boolean {
+    if (this.stubs.has(uri.toString())) return true;
+    return uri.scheme === 'file' && this.stubsDir.scheme === 'file' && isUnderDir(uri.fsPath, this.stubsDir.fsPath);
+  }
+
   private reloadExcludes(): void {
     this.excludeRegexCache.clear();
-    this.excludePatterns = vscode.workspace.getConfiguration('openps').get<string[]>('index.exclude', [
-      '**/.git/**',
-      '**/node_modules/**',
-      '**/out/**',
-      '**/output/**',
-      '**/dist/**',
-      '**/TestResults/**',
-    ]);
+    const raw = vscode.workspace.getConfiguration('openps').get<unknown>('index.exclude');
+    this.excludePatterns = Array.isArray(raw)
+      ? raw.filter((x): x is string => typeof x === 'string')
+      : [
+          '**/.git/**',
+          '**/node_modules/**',
+          '**/out/**',
+          '**/output/**',
+          '**/dist/**',
+          '**/TestResults/**',
+        ];
     this.excludeRegexes = compileGlobs(this.excludePatterns);
   }
 
   private excludeRegexesFor(uri?: vscode.Uri): RegExp[] {
     if (!uri) return this.excludeRegexes;
-    const pats = vscode.workspace.getConfiguration('openps', uri).get<string[]>('index.exclude', this.excludePatterns);
+    const raw = vscode.workspace.getConfiguration('openps', uri).get<unknown>('index.exclude');
+    const pats = Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : this.excludePatterns;
     const key = pats.join('\0');
     let compiled = this.excludeRegexCache.get(key);
     if (!compiled) {
@@ -287,16 +314,23 @@ export class Workspace implements vscode.Disposable {
   }
 
   private async withIoSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.disposed) return fn();
     if (this.ioActive >= MAX_CONCURRENT_IO) {
       await new Promise<void>((res) => this.ioQueue.push(res));
+      if (this.disposed) return fn();
+    } else {
+      this.ioActive++;
     }
-    this.ioActive++;
     try {
       return await fn();
     } finally {
-      this.ioActive--;
-      const next = this.ioQueue.shift();
-      if (next) next();
+      if (this.disposed) {
+        this.ioActive = Math.max(0, this.ioActive - 1);
+      } else {
+        const next = this.ioQueue.shift();
+        if (next) next(); // Direct slot handoff prevents microtask over-admission
+        else this.ioActive--;
+      }
     }
   }
 
@@ -392,11 +426,12 @@ export class Workspace implements vscode.Disposable {
   doc(document: vscode.TextDocument): OpenDoc {
     this.flush();
     const key = document.uri.toString();
-    if (!isIndexableUri(document.uri) || this.stubs.has(key)) {
+    const stub = this.isStubUri(document.uri);
+    if (!isIndexableUri(document.uri) || stub) {
       // Cache virtual documents (git diff, chat snapshot) and opened bundled stubs without mutating the workspace index
       const vCached = this.virtualDocCache.get(document);
       if (vCached && vCached.version === document.version) return vCached.doc;
-      const parsed = openDoc(key, document.getText(), this.stubs.has(key));
+      const parsed = openDoc(key, document.getText(), stub);
       this.virtualDocCache.set(document, { version: document.version, doc: parsed });
       return parsed;
     }
@@ -422,7 +457,7 @@ export class Workspace implements vscode.Disposable {
     this.index.set(parsed.info);
 
     let manifestChanged = false;
-    if (key.toLowerCase().endsWith('.psd1')) {
+    if (document.uri.scheme === 'file' && key.toLowerCase().endsWith('.psd1')) {
       const m = parseManifestDoc(parsed.doc, basename(document.uri.fsPath));
       if (m) {
         this.index.setManifest(m);
@@ -579,6 +614,7 @@ export class Workspace implements vscode.Disposable {
       if (this.stubs.has(uri)) continue;
       if (uniqueWords.some((w) => mayMention(filter, w))) candidates.push(uri);
     }
+    let sliceStart = Date.now();
     for (let i = 0; i < candidates.length; i += 24) {
       if (this.disposed || token?.isCancellationRequested) return;
       const slice = candidates.slice(i, i + 24);
@@ -587,86 +623,89 @@ export class Workspace implements vscode.Disposable {
       for (const d of docs) {
         if (this.disposed || token?.isCancellationRequested) return;
         if (d) fn(d);
+        if (Date.now() - sliceStart >= 16) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+          if (this.disposed || token?.isCancellationRequested) return;
+          sliceStart = Date.now();
+        }
       }
     }
   }
 
   async scan(): Promise<void> {
+    if (this.disposed) return;
     if (this.activeScan) {
       this.rescanPending = true;
       return this.activeScan;
     }
-    this.activeScan = this.runScanLoop();
+    const run = this.runScanLoop();
+    this.activeScan = run;
+    await run;
+  }
+
+  private async runScanLoop(): Promise<void> {
     try {
-      await this.activeScan;
+      do {
+        if (this.disposed) return;
+        this.rescanPending = false;
+        this.indexing = true;
+        this.onDidChangeIndexEmitter.fire();
+        try {
+          if (!this.stubsLoaded) {
+            await this.loadStubs();
+            if (this.disposed) return;
+            this.stubsLoaded = true;
+          }
+          await this.scanWorkspaceFiles();
+          if (this.disposed) return;
+          for (const td of vscode.workspace.textDocuments) {
+            if (td.languageId === 'powershell' && isIndexableUri(td.uri) && !this.isStubUri(td.uri)) {
+              this.parseOpen(td);
+            }
+          }
+          if (!this.disposed) {
+            this.log.info(`Indexed ${this.index.files.size} files (${this.index.symbolCount} symbols, ${this.index.manifests.size} manifests).`);
+          }
+        } catch (err) {
+          if (!this.disposed) this.log.warn(`Workspace scan failed: ${String(err)}`);
+        } finally {
+          this.indexing = false;
+          if (!this.disposed) this.onDidChangeIndexEmitter.fire();
+          this.readyResolve();
+        }
+      } while (this.rescanPending && !this.disposed);
     } finally {
       this.activeScan = undefined;
     }
   }
 
-  private async runScanLoop(): Promise<void> {
-    do {
-      if (this.disposed) return;
-      this.rescanPending = false;
-      this.indexing = true;
-      this.onDidChangeIndexEmitter.fire();
-      try {
-        if (!this.stubsLoaded) {
-          await this.loadStubs();
-          if (this.disposed) return;
-          this.stubsLoaded = true;
-        }
-        await this.scanWorkspaceFiles();
-        if (this.disposed) return;
-        for (const td of vscode.workspace.textDocuments) {
-          if (td.languageId === 'powershell' && isIndexableUri(td.uri) && !this.stubs.has(td.uri.toString())) {
-            this.parseOpen(td);
-          }
-        }
-        if (!this.disposed) {
-          this.log.info(`Indexed ${this.index.files.size} files (${this.index.symbolCount} symbols, ${this.index.manifests.size} manifests).`);
-        }
-      } catch (err) {
-        if (!this.disposed) this.log.warn(`Workspace scan failed: ${String(err)}`);
-      } finally {
-        this.indexing = false;
-        if (!this.disposed) this.onDidChangeIndexEmitter.fire();
-        this.readyResolve();
-      }
-    } while (this.rescanPending && !this.disposed);
-  }
-
   private async loadStubs(): Promise<void> {
     try {
       const entries = await vscode.workspace.fs.readDirectory(this.stubsDir);
+      if (this.disposed) return;
       const psFiles = entries.filter(([name, type]) => type === vscode.FileType.File && name.toLowerCase().endsWith('.ps1'));
       await Promise.all(psFiles.map(async ([name]) => {
+        if (this.disposed) return;
         const uri = vscode.Uri.joinPath(this.stubsDir, name);
         const key = uri.toString();
         try {
           const bytes = await vscode.workspace.fs.readFile(uri);
-          if (bytes.byteLength > STUB_MAX_BYTES) return;
+          if (this.disposed || bytes.byteLength > STUB_MAX_BYTES) return;
           const text = Buffer.from(bytes).toString('utf8');
           const parsed = openDoc(key, text, true);
           this.stubs.add(key);
           this.index.set(parsed.info);
         } catch (err) {
-          this.log.warn(`Failed to load stub ${name}: ${String(err)}`);
+          if (!this.disposed) this.log.warn(`Failed to load stub ${name}: ${String(err)}`);
         }
       }));
     } catch (err) {
-      this.log.warn(`Failed to read stubs directory: ${String(err)}`);
+      if (!this.disposed) this.log.warn(`Failed to read stubs directory: ${String(err)}`);
     }
   }
 
   private async scanWorkspaceFiles(): Promise<boolean> {
-    // Only pass brace-free patterns into findFiles' `{...}` alternation; `isExcluded` enforces all patterns including nested braces.
-    const safeExcludes = this.excludePatterns.filter((p) => !p.includes('{') && !p.includes('}'));
-    const excludeGlob = safeExcludes.length === 1
-      ? safeExcludes[0]
-      : safeExcludes.length > 1
-        ? `{${safeExcludes.join(',')}}`
-        : undefined;
+    const excludeGlob = this.findFilesExcludeGlob();
     const uris = await vscode.workspace.findFiles('**/*.{ps1,psm1,psd1}', excludeGlob);
     if (this.disposed) return false;
     const seen = new Set<string>();
@@ -695,11 +734,11 @@ export class Workspace implements vscode.Disposable {
   }
 
   private async indexDiskFile(uri: vscode.Uri, notify: boolean): Promise<boolean> {
-    if (this.disposed || uri.scheme !== 'file' || this.isExcluded(uri.fsPath)) return false;
+    if (this.disposed || uri.scheme !== 'file' || this.isStubUri(uri) || this.isExcluded(uri.fsPath)) return false;
     const key = uri.toString();
-    if (this.stubs.has(key) || this.openDocsMap.has(key)) return false;
+    if (this.openDocsMap.has(key)) return false;
 
-    const ticket = (this.reads.get(key) ?? 0) + 1;
+    const ticket = ++this.readSeq;
     this.reads.set(key, ticket);
     try {
       const readRes = await this.withIoSlot(async () => {
@@ -809,10 +848,14 @@ export class Workspace implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    this.readyResolve();
     if (this.folderTimer) { clearTimeout(this.folderTimer); this.folderTimer = undefined; }
     if (this.watcherTimer) { clearTimeout(this.watcherTimer); this.watcherTimer = undefined; }
     if (this.folderStatTimer) { clearTimeout(this.folderStatTimer); this.folderStatTimer = undefined; }
+    const waiters = this.ioQueue.splice(0);
+    for (const wake of waiters) wake();
     for (const d of this.disposables) d.dispose();
+    this.stubs.clear();
     this.openDocsMap.clear();
     this.diskDocCache.clear();
     this.inFlightReads.clear();
