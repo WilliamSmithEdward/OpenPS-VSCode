@@ -24,7 +24,7 @@ import {
 } from './pester';
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson } from './profile';
 import { documentLinks, foldingRanges, selectionRanges, todoMatches } from './ranges';
-import { checkRuntimeCompatibility, classifyRuntimePath, decodeTextBuffer, escapePsSingle, findBestMatchingRuntime, formatRunCommand, formatRuntimeLabel, nextExecutableLine, parsePwshVersionOutput, sideBySideSearchDirs, sortRuntimes, splitPsArgs, stripClixml, wellKnownRuntimePaths, type PsRuntimeInfo } from './runtime';
+import { checkRuntimeCompatibility, classifyRuntimePath, decodeTextBuffer, detectTextEncoding, encodeTextBuffer, escapePsSingle, findBestMatchingRuntime, formatRunCommand, formatRuntimeLabel, nextExecutableLine, parsePwshVersionOutput, sideBySideSearchDirs, sortRuntimes, splitPsArgs, stripClixml, wellKnownRuntimePaths, type PsRuntimeInfo } from './runtime';
 import { openDoc, Service } from './service';
 import { normalizeTypeName } from './symbols';
 import { parseScriptAnalyzerJson, rewriteEdits } from './tools';
@@ -1035,5 +1035,119 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     expect(profBoot).toContain('-Compress');
 
     expect(performance.now() - t0).toBeLessThan(2000);
+  });
+
+  it('hardens Round-3 prototype lookups, formatter switch OOM, duplicate aliases, rename quotes, JSON/JaCoCo bounds, and DAP', () => {
+    const t0 = performance.now();
+
+    // 1. Prototype-hostile names (`constructor`, `__proto__`) never crash Service, Paste, or Checks
+    const protoOpen = openDoc(
+      'file:///proto.ps1',
+      'class constructor { [int]$x }\nenum __proto__ { A }\nfunction constructor-Foo {}\nfunction __proto__-Bar {}\n[Diagnostics.CodeAnalysis.SuppressMessageAttribute("constructor", "")]\n$z = [c',
+    );
+    const protoIdx = new Index();
+    protoIdx.set(protoOpen.info);
+    const protoSvc = new Service(protoIdx);
+    expect(() => protoSvc.complete(protoOpen, protoOpen.doc.text.length)).not.toThrow();
+    const protoProblems = checkDoc(protoOpen.doc, protoIdx);
+    expect(protoProblems.every((p) => !p.message.includes('[native code]') && !p.message.includes('[object Object]'))).toBe(true);
+
+    const pasteFrom = parse('using namespace constructor\nusing namespace __proto__\n[Foo]$x = 1\n', 'file:///pfrom.ps1');
+    const pasteTo = parse('', 'file:///pto.ps1');
+    expect(() => pasteUsingEdits(pasteFrom, '[Foo]$x = 1', pasteTo, protoIdx)).not.toThrow();
+
+    // 2. Duplicate `[Alias(...)]` extraction deduplicated when param(...) is present
+    const aliasOpen = openDoc('file:///alias-dedup.ps1', 'function Get-Stuff {\n[Alias("gs", "stuff")]\nparam($Path)\n}\n');
+    const aliasSym = aliasOpen.info.symbols.find((s) => s.name === 'Get-Stuff');
+    expect(aliasSym?.aliases).toEqual(['gs', 'stuff']);
+    expect(aliasOpen.info.aliases.length).toBe(2);
+
+    // 3. Quoted module-qualified call rename span targets only the command name inside quotes
+    const modCallSrc = "function Get-Foo {}\n& 'MyMod\\Get-Foo'\n";
+    const modCallOpen = openDoc('file:///modcall.ps1', modCallSrc);
+    const modCallIdx = new Index();
+    modCallIdx.set(modCallOpen.info);
+    const modCallSvc = new Service(modCallIdx);
+    const fooSym = modCallOpen.info.symbols.find((s) => s.name === 'Get-Foo')!;
+    const fooRefs = modCallSvc.referencesInDoc(modCallOpen, { kind: 'sym', sym: fooSym, span: { start: 0, end: 1 } });
+    expect(fooRefs.map((r) => modCallSrc.slice(r.start, r.end))).toEqual(['Get-Foo', 'Get-Foo']);
+
+    // 4. Hover uses dynamic backtick fences so triple backticks in literals do not break out
+    const fenceSrc = "$x = '```'\n$x\n";
+    const fenceOpen = openDoc('file:///fence.ps1', fenceSrc);
+    const fenceSvc = new Service(new Index());
+    const fenceHover = fenceSvc.hover(fenceOpen, fenceSrc.lastIndexOf('$x') + 1);
+    expect(fenceHover?.markdown).toContain('````powershell');
+
+    // 5. Valid zero-error switch bareword `a(` does not OOM formatter, and invalid tabSize never throws
+    const switchSrc = 'switch ($x) {\n' + 'a( {}\n'.repeat(12_000) + '}\n';
+    const switchFmt = formatPowerShell(switchSrc, { tabSize: 4, insertSpaces: true });
+    expect((switchFmt?.length ?? 0)).toBeLessThan(2_000_000);
+    expect(() => formatPowerShell('$x=1\n', { tabSize: -1 })).not.toThrow();
+    expect(() => formatPowerShell('$x=1\n', { tabSize: Infinity })).not.toThrow();
+
+    // 6. Hostile `{ toString: 1, valueOf: 1 }` and `1e309` (Infinity) in PSScriptAnalyzer / Profile / JaCoCo
+    const pssaBad = parseScriptAnalyzerJson(JSON.stringify([
+      { Message: 'm1', Severity: { toString: 1, valueOf: 1 }, Line: { toString: 1, valueOf: 1 }, Column: 1e309 },
+      { Message: 'm2', Severity: 'Warning', Line: 1e309, Column: -5 },
+    ]));
+    expect(pssaBad.length).toBe(2);
+    expect(pssaBad.every((d) => Number.isFinite(d.line) && d.line >= 0 && Number.isFinite(d.column) && d.column >= 0)).toBe(true);
+
+    const profBad = parseProfileJson(JSON.stringify({
+      functions: [{ name: 'f', selfUs: { toString: 1, valueOf: 1 }, line: 1e309, calls: -1 }],
+    }));
+    expect(profBad?.totalUs).toBe(0);
+    expect(profBad?.functions[0].line).toBe(0);
+
+    const ssBad = parseProfileJson(JSON.stringify({
+      shared: { frames: [{ name: 'f', file: 'a.ps1', line: 1 }] },
+      profiles: [{ type: 'evented', unit: 'milliseconds', events: [{ type: 'O', at: 1e309, frame: 0 }, { type: 'C', at: 1e309, frame: 0 }] }],
+    }));
+    expect(Number.isFinite(ssBad?.totalUs ?? NaN)).toBe(true);
+    expect(Number.isNaN(ssBad?.totalUs ?? NaN)).toBe(false);
+
+    const covBad = parseJaCoCoXml('<report><sourcefile name="a.ps1"><line nr="bad" ci="1"/><line nr="0" ci="-5"/><line nr="1e400" ci="NaN"/><line nr="5" ci="2"/></sourcefile></report>');
+    expect(covBad.get('a.ps1')).toEqual([{ line: 4, hits: 2 }]);
+
+    // 7. Suppression O(log K) lookup (no backward scan) + SubtypeMap O(K) dedup
+    const nestedSup = "[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingCmdletAliases', '')]\nfunction Test-Outer {\n"
+      + "[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingCmdletAliases', '')]$a = 1\n".repeat(1500)
+      + 'gci\n'.repeat(1500)
+      + '}\n';
+    const nestedSupOpen = openDoc('file:///nested-sup.ps1', nestedSup);
+    const nestedSupIdx = new Index();
+    nestedSupIdx.set(nestedSupOpen.info);
+    expect(checkDoc(nestedSupOpen.doc, nestedSupIdx).filter((p) => p.code === 'alias-usage')).toEqual([]);
+
+    const subSrc = 'class Base {}\n' + Array.from({ length: 1500 }, (_, i) => `class Sub${i} : Base {}`).join('\n');
+    const subOpen = openDoc('file:///subs.ps1', subSrc);
+    const subIdx = new Index();
+    subIdx.set(subOpen.info);
+    expect(subIdx.directSubtypesOf('Base').length).toBe(1500);
+
+    // 8. Move case-sensitivity alignment (case-sensitive on Linux, case-insensitive on Windows/macOS)
+    const mvDoc = parse('. ./Helper.ps1\n', 'file:///proj/Main.ps1');
+    expect(moveReferenceEdits(mvDoc, '/proj/Main.ps1', '/proj/helper.ps1', '/proj/sub/helper.ps1', true)).toEqual([]);
+    expect(moveReferenceEdits(mvDoc, '/proj/Main.ps1', '/proj/helper.ps1', '/proj/sub/helper.ps1', false).length).toBe(1);
+
+    // 9. BOM / UTF-16 encoding detection and lossless round-trip
+    for (const enc of ['utf8', 'utf8-bom', 'utf16le', 'utf16be'] as const) {
+      const buf = encodeTextBuffer('$greeting = "héllo"\n', enc);
+      expect(detectTextEncoding(buf)).toBe(enc);
+      expect(decodeTextBuffer(buf)).toBe('$greeting = "héllo"\n');
+    }
+
+    // 10. DAP bootstrap Round-3 invariants
+    const dapBoot = buildDebugBootstrap({ port: 9999, token: 'tok', scriptPath: 'a.ps1', breakpoints: [], deferBreakpoints: true });
+    expect(dapBoot).toContain('System.Collections.ICollection');
+    expect(dapBoot).toContain('System.Collections.IEnumerable');
+    expect(dapBoot).toContain('-not $script:__rxEof -and $__sock.Poll');
+    expect(dapBoot).toContain('if ($null -eq $__rawInit) { return }');
+    expect(dapBoot).toContain('$script:__terminated');
+    expect(dapBoot).toContain('Register-OpenPsRef $res[0]');
+    expect(dapBoot).toContain('$__initBpsByFile');
+
+    expect(performance.now() - t0).toBeLessThan(2500);
   });
 });

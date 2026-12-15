@@ -7,13 +7,14 @@ import { stat } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import { movedFileOutgoingEdits, moveReferenceEdits } from './core/move';
+import { isUncPath } from './launchpad';
 import type { Workspace } from './workspace';
 
 const PS_FILE_RE = /\.(?:ps1|psm1|psd1)$/i;
 
 function normalizePathKey(p: string): string {
   const norm = p.replace(/\\/g, '/');
-  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+  return process.platform === 'linux' ? norm : norm.toLowerCase();
 }
 
 interface MovedFile {
@@ -26,13 +27,15 @@ interface MovedFile {
 interface PendingFileEdits {
   uri: vscode.Uri;
   openVersion: number | undefined;
+  diskStat?: { mtimeMs: number; size: number };
   edits: vscode.TextEdit[];
 }
 
 export function registerMove(workspace: Workspace): vscode.Disposable[] {
   let disposed = false;
+  let renameChain: Promise<void> = Promise.resolve();
 
-  const onRename = vscode.workspace.onDidRenameFiles(async (event) => {
+  const handleRename = async (event: vscode.FileRenameEvent) => {
     try {
       if (disposed) return;
       const mode = vscode.workspace.getConfiguration('openps', event.files[0]?.newUri)
@@ -59,6 +62,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
       for (const f of event.files) {
         if (disposed) return;
         if (f.oldUri.scheme !== 'file' || f.newUri.scheme !== 'file') continue;
+        if (isUncPath(f.oldUri.fsPath) || isUncPath(f.newUri.fsPath)) continue;
         if (PS_FILE_RE.test(f.oldUri.fsPath)) {
           addMoved(f.oldUri.fsPath, f.newUri.fsPath, f.newUri);
           continue;
@@ -113,6 +117,8 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
           entry = { uri, openVersion: live?.version, edits: [] };
           fileEdits.set(key, entry);
         }
+        // Reject overlapping or duplicate edits targeting the same span so applyEdit never fails
+        if (entry.edits.some((ex) => ex.range.intersection(range) !== undefined)) return;
         entry.edits.push(vscode.TextEdit.replace(range, newText));
         editCount++;
       };
@@ -179,6 +185,17 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
 
       if (disposed || cancelled || editCount === 0) return;
 
+      // Snapshot mtime/size for closed files before prompting so delayed confirmation never corrupts externally modified files
+      const entries = [...fileEdits.values()];
+      await Promise.all(entries.map(async (entry) => {
+        if (entry.openVersion !== undefined || entry.uri.scheme !== 'file' || isUncPath(entry.uri.fsPath)) return;
+        try {
+          const st = await stat(entry.uri.fsPath);
+          if (st.isFile()) entry.diskStat = { mtimeMs: st.mtimeMs, size: st.size };
+        } catch { /* ignore */ }
+      }));
+      if (disposed) return;
+
       if (mode === 'prompt') {
         const answer = await vscode.window.showInformationMessage(
           vscode.l10n.t('Update {0} PowerShell reference(s) for moved file?', editCount),
@@ -188,8 +205,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         if (disposed || answer !== vscode.l10n.t('Update')) return;
       }
 
-      // Re-verify live open document versions before applying edits in bounded chunks
-      const entries = [...fileEdits.values()];
+      // Re-verify live open document versions and closed-file mtime/size before applying edits in bounded chunks
       for (let i = 0; i < entries.length; i += 32) {
         if (disposed) break;
         const batch = new vscode.WorkspaceEdit();
@@ -199,8 +215,17 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
           const live = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
           if (entry.openVersion !== undefined) {
             if (!live || live.version !== entry.openVersion) continue;
-          } else if (live?.isDirty) {
-            continue;
+          } else {
+            if (live) continue;
+            if (!entry.diskStat || entry.uri.scheme !== 'file' || isUncPath(entry.uri.fsPath)) continue;
+            try {
+              const curSt = await stat(entry.uri.fsPath);
+              if (!curSt.isFile() || curSt.mtimeMs !== entry.diskStat.mtimeMs || curSt.size !== entry.diskStat.size) {
+                continue;
+              }
+            } catch {
+              continue;
+            }
           }
           batch.set(entry.uri, entry.edits);
           batchFiles++;
@@ -210,6 +235,10 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
     } catch {
       // Ignore transient rename or shutdown failures
     }
+  };
+
+  const onRename = vscode.workspace.onDidRenameFiles((event) => {
+    renameChain = renameChain.then(() => handleRename(event)).catch(() => undefined);
   });
 
   return [

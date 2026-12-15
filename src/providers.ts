@@ -4,7 +4,7 @@
  * semantic tokens, inlay hints, hierarchies, CodeLens (including Pester Run/Debug),
  * and debounced TODO decorations.
  */
-import { stat, writeFile } from 'node:fs/promises';
+import { open as fsOpen, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { codeActions, expandAllAliases, organizeUsings } from './core/actions';
@@ -14,7 +14,7 @@ import { formatOnTypeLine, formatPowerShell, formatPowerShellRange, type BraceSt
 import { compileGlobs, matchesAny } from './core/glob';
 import { discoverPesterTests, isPesterTestFile, type PesterTestNode } from './core/pester';
 import { documentLinks, foldingRanges, selectionRanges, todoMatches } from './core/ranges';
-import { escapePsSingle } from './core/runtime';
+import { decodeTextBuffer, detectTextEncoding, encodeTextBuffer, escapePsSingle } from './core/runtime';
 import {
   SEMANTIC_TOKEN_MODIFIERS,
   SEMANTIC_TOKEN_TYPES,
@@ -23,7 +23,7 @@ import {
 } from './core/service';
 import type { Sym, SymKind } from './core/symbols';
 import { effectiveTargetVersion, versionErrors } from './core/versions';
-import { isUncPath, readStringArraySetting } from './launchpad';
+import { isUncPath, readBoundedFileBuffer, readStringArraySetting } from './launchpad';
 import type { ToolsController } from './tools';
 import { isIndexableUri, type Workspace } from './workspace';
 
@@ -33,6 +33,11 @@ const DIAG_DEBOUNCE_MS = 150;
 const TODO_DEBOUNCE_MS = 200;
 const WORKSPACE_SWEEP_DELAY_MS = 1500;
 const SLICE_MS = 16;
+const MAX_TODO_DECORATIONS = 2000;
+const MAX_REFERENCES = 2000;
+const MAX_INCOMING_CALLERS = 500;
+const MAX_INCOMING_RANGES = 2000;
+const MAX_FORMAT_FILE_BYTES = 4 * 1024 * 1024;
 
 function toVsCompletionKind(kind: CompletionItemKind): vscode.CompletionItemKind {
   switch (kind) {
@@ -150,13 +155,14 @@ export interface TodoController {
 export function registerTodos(workspace: Workspace): TodoController {
   const shown = new Map<string, vscode.Range[]>();
   const timers = new Map<string, NodeJS.Timeout>();
+  let disposed = false;
   const dec = vscode.window.createTextEditorDecorationType({
     color: new vscode.ThemeColor('openps.todoForeground'),
     fontWeight: 'bold',
   });
 
   const refreshEditor = (editor: vscode.TextEditor | undefined) => {
-    if (!editor) return;
+    if (disposed || !editor) return;
     if (editor.document.languageId !== 'powershell') {
       editor.setDecorations(dec, []);
       shown.delete(editor.document.uri.toString());
@@ -169,17 +175,20 @@ export function registerTodos(workspace: Workspace): TodoController {
     );
     const open = workspace.doc(editor.document);
     const matches = todoMatches(open.doc, keywords);
-    const ranges = matches.map((m) => workspace.rangeOf(open, m));
+    const capped = matches.length > MAX_TODO_DECORATIONS ? matches.slice(0, MAX_TODO_DECORATIONS) : matches;
+    const ranges = capped.map((m) => workspace.rangeOf(open, m));
     shown.set(editor.document.uri.toString(), ranges);
     editor.setDecorations(dec, ranges);
   };
 
   const scheduleEditor = (document: vscode.TextDocument) => {
+    if (disposed) return;
     const key = document.uri.toString();
     const prev = timers.get(key);
     if (prev) clearTimeout(prev);
     timers.set(key, setTimeout(() => {
       timers.delete(key);
+      if (disposed) return;
       for (const ed of vscode.window.visibleTextEditors) {
         if (ed.document === document) refreshEditor(ed);
       }
@@ -187,6 +196,7 @@ export function registerTodos(workspace: Workspace): TodoController {
   };
 
   const refreshAll = () => {
+    if (disposed) return;
     for (const ed of vscode.window.visibleTextEditors) refreshEditor(ed);
   };
 
@@ -199,10 +209,9 @@ export function registerTodos(workspace: Workspace): TodoController {
       vscode.window.onDidChangeActiveTextEditor((ed) => refreshEditor(ed)),
       vscode.window.onDidChangeVisibleTextEditors(() => refreshAll()),
       vscode.workspace.onDidOpenTextDocument((d) => {
-        if (d.languageId === 'powershell') {
-          for (const ed of vscode.window.visibleTextEditors) {
-            if (ed.document === d) refreshEditor(ed);
-          }
+        // Also refresh non-powershell docs so language-mode switches clear stale TODO decorations
+        for (const ed of vscode.window.visibleTextEditors) {
+          if (ed.document === d) refreshEditor(ed);
         }
       }),
       vscode.workspace.onDidChangeTextDocument((e) => {
@@ -219,6 +228,7 @@ export function registerTodos(workspace: Workspace): TodoController {
         if (e.affectsConfiguration('openps.todo.keywords')) refreshAll();
       }),
       new vscode.Disposable(() => {
+        disposed = true;
         for (const t of timers.values()) clearTimeout(t);
         timers.clear();
         shown.clear();
@@ -327,7 +337,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const publishDocDiagnostics = (document: vscode.TextDocument) => {
     if (disposed || document.languageId !== 'powershell') return;
-    if (!isIndexableUri(document.uri) || isDiagExcludedOrDisabled(document.uri)) {
+    if (!isIndexableUri(document.uri) || workspace.isStubUri(document.uri) || isDiagExcludedOrDisabled(document.uri)) {
       diagCollection.delete(document.uri);
       problemCache.delete(document.uri.toString());
       return;
@@ -343,7 +353,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const scheduleDocDiagnostics = (document: vscode.TextDocument) => {
-    if (disposed || document.languageId !== 'powershell' || !isIndexableUri(document.uri)) return;
+    if (disposed || document.languageId !== 'powershell' || !isIndexableUri(document.uri) || workspace.isStubUri(document.uri)) return;
     const key = document.uri.toString();
     const prev = diagTimers.get(key);
     if (prev) clearTimeout(prev);
@@ -620,7 +630,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     return undefined;
   };
 
-  // 8. References (Bloom-filtered across workspace with cancellation, including cross-file function parameters)
+  // 8. References (Bloom-filtered across workspace with cancellation and IPC cap, including cross-file function parameters)
   const referencesProvider = vscode.languages.registerReferenceProvider(PS_SELECTOR, {
     async provideReferences(document, position, ctx, token) {
       const open = workspace.doc(document);
@@ -631,18 +641,29 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       if (paramCmd) {
         const aliases = [...(workspace.index.aliasesForTarget(paramCmd.cmd.key) ?? [])];
         const visited = new Set<string>();
+        const cts = new vscode.CancellationTokenSource();
+        const fwd = token.onCancellationRequested(() => cts.cancel());
         const scanDoc = (d: OpenDoc) => {
           if (visited.has(d.doc.uri)) return;
           visited.add(d.doc.uri);
           for (const hit of workspace.service.referencesInDoc(d, res)) {
             if (!ctx.includeDeclaration && hit.uri === paramCmd.cmd.uri && paramCmd.declStart !== undefined && hit.start === paramCmd.declStart) continue;
+            if (locs.length >= MAX_REFERENCES) {
+              cts.cancel();
+              return;
+            }
             locs.push(new vscode.Location(vscode.Uri.parse(hit.uri), workspace.rangeOf(d, hit)));
           }
         };
-        await workspace.eachMentioningAny([paramCmd.cmd.name, ...aliases], scanDoc, token);
-        if (!token.isCancellationRequested && !visited.has(paramCmd.cmd.uri)) {
-          const declDoc = await resolveDoc(paramCmd.cmd.uri, document, open);
-          if (declDoc) scanDoc(declDoc);
+        try {
+          await workspace.eachMentioningAny([paramCmd.cmd.name, ...aliases], scanDoc, cts.token);
+          if (!token.isCancellationRequested && locs.length < MAX_REFERENCES && !visited.has(paramCmd.cmd.uri)) {
+            const declDoc = await resolveDoc(paramCmd.cmd.uri, document, open);
+            if (declDoc) scanDoc(declDoc);
+          }
+        } finally {
+          fwd.dispose();
+          cts.dispose();
         }
         return locs;
       }
@@ -650,18 +671,42 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         for (const hit of workspace.service.referencesInDoc(open, res)) {
           if (!ctx.includeDeclaration && res.kind === 'local' && hit.start === res.local.start) continue;
           if (!ctx.includeDeclaration && res.kind === 'objprop' && res.keySpan && hit.start === res.keySpan.start) continue;
+          if (locs.length >= MAX_REFERENCES) break;
           locs.push(new vscode.Location(document.uri, workspace.rangeOf(open, hit)));
         }
         return locs;
       }
       if (res.kind === 'sym') {
-        const searchWord = res.sym.isConstructor && res.sym.container ? res.sym.container : res.sym.name;
-        await workspace.eachMentioning(searchWord, (d) => {
-          for (const hit of workspace.service.referencesInDoc(d, res)) {
-            if (!ctx.includeDeclaration && hit.uri === res.sym.uri && hit.start === res.sym.nameStart) continue;
-            locs.push(new vscode.Location(vscode.Uri.parse(hit.uri), workspace.rangeOf(d, hit)));
+        // Non-global top-level script variables/parameters only resolve within their declaring file
+        if ((res.sym.kind === 'variable' || res.sym.kind === 'parameter') && res.sym.scope !== 'global') {
+          const declDoc = await resolveDoc(res.sym.uri, document, open);
+          if (declDoc) {
+            for (const hit of workspace.service.referencesInDoc(declDoc, res)) {
+              if (!ctx.includeDeclaration && hit.uri === res.sym.uri && hit.start === res.sym.nameStart) continue;
+              if (locs.length >= MAX_REFERENCES) break;
+              locs.push(new vscode.Location(vscode.Uri.parse(hit.uri), workspace.rangeOf(declDoc, hit)));
+            }
           }
-        }, token);
+          return locs;
+        }
+        const searchWord = res.sym.isConstructor && res.sym.container ? res.sym.container : res.sym.name;
+        const cts = new vscode.CancellationTokenSource();
+        const fwd = token.onCancellationRequested(() => cts.cancel());
+        try {
+          await workspace.eachMentioning(searchWord, (d) => {
+            for (const hit of workspace.service.referencesInDoc(d, res)) {
+              if (!ctx.includeDeclaration && hit.uri === res.sym.uri && hit.start === res.sym.nameStart) continue;
+              if (locs.length >= MAX_REFERENCES) {
+                cts.cancel();
+                return;
+              }
+              locs.push(new vscode.Location(vscode.Uri.parse(hit.uri), workspace.rangeOf(d, hit)));
+            }
+          }, cts.token);
+        } finally {
+          fwd.dispose();
+          cts.dispose();
+        }
       }
       return locs;
     },
@@ -702,12 +747,21 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     },
     async provideRenameEdits(document, position, newName, token) {
       const cleanNew = extractBareName(newName.trim());
-      if (!cleanNew) return undefined;
+      if (!cleanNew || /[\r\n\0]/.test(cleanNew)) return undefined;
       const open = workspace.doc(document);
       const res = workspace.service.resolve(open, workspace.offsetOf(open, position));
       if (!res) return undefined;
-      if (res.kind === 'sym' && (res.sym.isStub || res.viaAlias || res.sym.isConstructor)) return undefined;
-      if (res.kind === 'param' && (res.cmd.isStub || res.viaAlias)) return undefined;
+      if (res.kind === 'sym') {
+        if (res.sym.isStub || res.viaAlias || res.sym.isConstructor) return undefined;
+        if (res.sym.kind === 'class' || res.sym.kind === 'enum' || res.sym.kind === 'method' || res.sym.kind === 'property' || res.sym.kind === 'enumMember') {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanNew)) return undefined;
+        } else if (res.sym.kind === 'function' || res.sym.kind === 'filter') {
+          if (/[\s'"$;{}()|&<>`\\/]/.test(cleanNew)) return undefined;
+        }
+      } else if (res.kind === 'param') {
+        if (res.cmd.isStub || res.viaAlias) return undefined;
+        if (!/^[A-Za-z0-9_]+$/.test(cleanNew)) return undefined;
+      }
       const edit = new vscode.WorkspaceEdit();
       const visited = new Set<string>();
       const applyHits = (d: OpenDoc) => {
@@ -731,7 +785,12 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       } else if (res.kind === 'local' || res.kind === 'objprop') {
         applyHits(open);
       } else if (res.kind === 'sym') {
-        await workspace.eachMentioning(res.sym.name, applyHits, token);
+        if ((res.sym.kind === 'variable' || res.sym.kind === 'parameter') && res.sym.scope !== 'global') {
+          const declDoc = await resolveDoc(res.sym.uri, document, open);
+          if (declDoc) applyHits(declDoc);
+        } else {
+          await workspace.eachMentioning(res.sym.name, applyHits, token);
+        }
       }
       if (token.isCancellationRequested) return undefined;
       return edit;
@@ -1107,27 +1166,45 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const aliases = workspace.index.aliasesForTarget(sym.key);
         if (aliases) searchWords.push(...aliases);
       }
-      await workspace.eachMentioningAny(searchWords, (d) => {
-        for (const c of workspace.service.incomingCallsInDoc(d, sym)) {
-          const gKey = `${c.caller.uri}:${c.caller.nameStart}`;
-          const r = workspace.rangeOf(d, c.span);
-          const existing = grouped.get(gKey);
-          if (existing) {
-            existing.ranges.push(r);
-          } else {
-            const fromItem = new vscode.CallHierarchyItem(
-              toVsSymbolKind(c.caller.kind),
-              c.caller.name,
-              c.caller.container ?? '',
-              vscode.Uri.parse(c.caller.uri),
-              workspace.rangeOf(d, { start: c.caller.start, end: c.caller.end }),
-              workspace.rangeOf(d, { start: c.caller.nameStart, end: c.caller.nameEnd }),
-            );
-            callHierarchySyms.set(fromItem, c.caller);
-            grouped.set(gKey, { caller: c.caller, item: fromItem, ranges: [r] });
+      const cts = new vscode.CancellationTokenSource();
+      const fwd = token.onCancellationRequested(() => cts.cancel());
+      let totalRanges = 0;
+      try {
+        await workspace.eachMentioningAny(searchWords, (d) => {
+          for (const c of workspace.service.incomingCallsInDoc(d, sym)) {
+            if (totalRanges >= MAX_INCOMING_RANGES) {
+              cts.cancel();
+              return;
+            }
+            const gKey = `${c.caller.uri}:${c.caller.nameStart}`;
+            const r = workspace.rangeOf(d, c.span);
+            const existing = grouped.get(gKey);
+            if (existing) {
+              existing.ranges.push(r);
+              totalRanges++;
+            } else {
+              if (grouped.size >= MAX_INCOMING_CALLERS) {
+                cts.cancel();
+                return;
+              }
+              const fromItem = new vscode.CallHierarchyItem(
+                toVsSymbolKind(c.caller.kind),
+                c.caller.name,
+                c.caller.container ?? '',
+                vscode.Uri.parse(c.caller.uri),
+                workspace.rangeOf(d, { start: c.caller.start, end: c.caller.end }),
+                workspace.rangeOf(d, { start: c.caller.nameStart, end: c.caller.nameEnd }),
+              );
+              callHierarchySyms.set(fromItem, c.caller);
+              grouped.set(gKey, { caller: c.caller, item: fromItem, ranges: [r] });
+              totalRanges++;
+            }
           }
-        }
-      }, token);
+        }, cts.token);
+      } finally {
+        fwd.dispose();
+        cts.dispose();
+      }
       return [...grouped.values()].map((g) => new vscode.CallHierarchyIncomingCall(g.item, g.ranges));
     },
   });
@@ -1571,24 +1648,41 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     try {
       const uris = [...workspace.index.files.keys()].filter((u) => !workspace.isStub(u));
       const openEdits: Array<{ uri: vscode.Uri; version: number; range: vscode.Range; text: string }> = [];
-      let pendingDiskWrites: Array<{ uriStr: string; path: string; text: string }> = [];
+      let pendingDiskWrites: Array<{ uriStr: string; path: string; bytes: Buffer; mtimeMs: number; size: number }> = [];
       let appliedDisk = 0;
+
+      const writeClosedIfUnchanged = async (
+        w: { uriStr: string; path: string; bytes: Buffer; mtimeMs: number; size: number },
+        liveOpen: ReadonlySet<string>,
+      ): Promise<boolean> => {
+        // Never overwrite a file if opened in an editor, deleted, or modified on disk since read
+        if (disposed || liveOpen.has(w.uriStr) || isUncPath(w.path)) return false;
+        let fh;
+        try {
+          fh = await fsOpen(w.path, 'r+');
+          const st = await fh.stat();
+          if (!st.isFile() || st.mtimeMs !== w.mtimeMs || st.size !== w.size) return false;
+          let offset = 0;
+          while (offset < w.bytes.length) {
+            const { bytesWritten } = await fh.write(w.bytes, offset, w.bytes.length - offset, offset);
+            if (bytesWritten <= 0) return false;
+            offset += bytesWritten;
+          }
+          await fh.truncate(w.bytes.length);
+          return true;
+        } catch {
+          return false;
+        } finally {
+          if (fh) await fh.close().catch(() => undefined);
+        }
+      };
 
       const flushDiskBatch = async () => {
         if (pendingDiskWrites.length === 0) return;
         const batch = pendingDiskWrites;
         pendingDiskWrites = [];
         const liveOpen = new Set(vscode.workspace.textDocuments.map((d) => d.uri.toString()));
-        const results = await Promise.all(batch.map(async (w) => {
-          // Do not overwrite a file on disk if the user opened it in an editor while formatting ran
-          if (disposed || liveOpen.has(w.uriStr)) return false;
-          try {
-            await writeFile(w.path, w.text, 'utf8');
-            return true;
-          } catch {
-            return false;
-          }
-        }));
+        const results = await Promise.all(batch.map((w) => writeClosedIfUnchanged(w, liveOpen)));
         for (const ok of results) if (ok) appliedDisk++;
       };
 
@@ -1608,25 +1702,25 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
             const cfg = vscode.workspace.getConfiguration('openps', uri);
             const excl = getDiagExcludes(cfg);
             if (uri.scheme === 'file') {
+              if (isUncPath(uri.fsPath)) continue;
               if (matchesAny(uri.fsPath, excl)) continue;
               const rel = vscode.workspace.asRelativePath(uri, false);
               if (rel !== uri.fsPath && matchesAny(rel, excl)) continue;
             }
-            const liveDocBefore = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
-            const open = liveDocBefore ? workspace.doc(liveDocBefore) : await workspace.getDocByUri(uriStr);
-            if (disposed || token.isCancellationRequested) return true;
-            if (!open) continue;
             const editorCfg = vscode.workspace.getConfiguration('editor', uri);
-            const tabSize = editorCfg.get<number>('tabSize', 4);
+            const rawTab = editorCfg.get<unknown>('tabSize', 4);
+            const tabSize = typeof rawTab === 'number' && Number.isFinite(rawTab) ? rawTab : 4;
             const insertSpaces = editorCfg.get<boolean>('insertSpaces', true);
             const braces = cfg.get<BraceStyle>('format.braces', 'otbs');
             const alignProperties = cfg.get<boolean>('format.alignProperties', false);
-            const formatted = formatPowerShell(open.doc.text, { tabSize, insertSpaces, braces, alignProperties });
-            if (formatted) {
-              const liveDocAfter = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
-              if (liveDocAfter) {
-                // Only queue open-editor edit if we formatted its current version (never clobber concurrent edits)
-                if (liveDocBefore && liveDocAfter.version === liveDocBefore.version) {
+
+            const liveDocBefore = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+            if (liveDocBefore) {
+              const open = workspace.doc(liveDocBefore);
+              const formatted = formatPowerShell(open.doc.text, { tabSize, insertSpaces, braces, alignProperties });
+              if (formatted) {
+                const liveDocAfter = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+                if (liveDocAfter && liveDocAfter.version === liveDocBefore.version) {
                   openEdits.push({
                     uri,
                     version: liveDocAfter.version,
@@ -1634,9 +1728,28 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
                     text: formatted,
                   });
                 }
-              } else if (uri.scheme === 'file') {
-                pendingDiskWrites.push({ uriStr, path: uri.fsPath, text: formatted });
-                if (pendingDiskWrites.length >= 16) await flushDiskBatch();
+              }
+            } else if (uri.scheme === 'file') {
+              // Read directly from disk (bypassing stale diskDocCache) and preserve UTF-8 BOM / UTF-16 encodings
+              const readRes = await readBoundedFileBuffer(uri.fsPath, MAX_FORMAT_FILE_BYTES).catch(() => undefined);
+              if (disposed || token.isCancellationRequested) return true;
+              if (readRes && readRes.status === 'ok') {
+                const encoding = detectTextEncoding(readRes.buf);
+                const text = decodeTextBuffer(readRes.buf);
+                const formatted = formatPowerShell(text, { tabSize, insertSpaces, braces, alignProperties });
+                if (formatted) {
+                  const liveDocAfter = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+                  if (!liveDocAfter) {
+                    pendingDiskWrites.push({
+                      uriStr,
+                      path: uri.fsPath,
+                      bytes: encodeTextBuffer(formatted, encoding),
+                      mtimeMs: readRes.mtimeMs,
+                      size: readRes.size,
+                    });
+                    if (pendingDiskWrites.length >= 16) await flushDiskBatch();
+                  }
+                }
               }
             }
             if ((i + 1) % 10 === 0) {
@@ -1651,7 +1764,15 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           return false;
         },
       );
-      if (cancelled || disposed) return;
+      if (disposed) return;
+      if (cancelled) {
+        if (appliedDisk > 0) {
+          void vscode.window.showInformationMessage(
+            vscode.l10n.t('Formatting cancelled after updating {0} PowerShell files.', appliedDisk),
+          );
+        }
+        return;
+      }
       if (openEdits.length === 0 && appliedDisk === 0) {
         void vscode.window.showInformationMessage(vscode.l10n.t('All workspace PowerShell files are already formatted.'));
         return;
@@ -1725,7 +1846,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       }
       problemCache.delete(key);
       const scope = vscode.workspace.getConfiguration('openps', d.uri).get<string>('diagnostics.scope', 'open');
-      if (!isIndexableUri(d.uri) || scope !== 'workspace') {
+      if (!isIndexableUri(d.uri) || workspace.isStubUri(d.uri) || scope !== 'workspace') {
         diagCollection.delete(d.uri);
       }
     }),

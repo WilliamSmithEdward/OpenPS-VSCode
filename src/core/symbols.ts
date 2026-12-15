@@ -138,7 +138,7 @@ export const APPROVED_VERB_LIST: readonly ApprovedVerbInfo[] = [
 export const APPROVED_VERBS = new Set(APPROVED_VERB_LIST.map((v) => v.verb.toLowerCase()));
 
 /** Common synonym suggestions for unapproved verbs -> approved verb. */
-export const VERB_SYNONYMS: Record<string, string> = {
+export const VERB_SYNONYMS: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
   create: 'New',
   make: 'New',
   generate: 'New',
@@ -196,7 +196,7 @@ export const VERB_SYNONYMS: Record<string, string> = {
   post: 'Send',
   encrypt: 'Protect',
   decrypt: 'Unprotect',
-};
+});
 
 export interface OperatorDoc {
   title: string;
@@ -204,7 +204,7 @@ export interface OperatorDoc {
   minVersion?: string;
 }
 
-export const OPERATOR_DOCS: Readonly<Record<string, OperatorDoc>> = {
+export const OPERATOR_DOCS: Readonly<Record<string, OperatorDoc>> = Object.assign(Object.create(null) as Record<string, OperatorDoc>, {
   '-eq': { title: 'Equal (case-insensitive)', summary: 'Compares two values for equality; on an array LHS, filters matching elements.' },
   '-ieq': { title: 'Equal (explicitly case-insensitive)', summary: 'Case-insensitive equality comparison.' },
   '-ceq': { title: 'Equal (case-sensitive)', summary: 'Case-sensitive equality comparison.' },
@@ -277,7 +277,7 @@ export const OPERATOR_DOCS: Readonly<Record<string, OperatorDoc>> = {
   '&&': { title: 'Pipeline Chain AND', summary: 'Runs the right pipeline only if the left pipeline succeeded (`$?` is `$true`).', minVersion: '7.0' },
   '||': { title: 'Pipeline Chain OR', summary: 'Runs the right pipeline only if the left pipeline failed (`$?` is `$false`).', minVersion: '7.0' },
   '&': { title: 'Background Job Operator', summary: 'Runs the pipeline asynchronously in a background job and returns a `[Job]` object.', minVersion: '6.0' },
-};
+});
 
 export interface RequiresDirectiveInfo {
   flag: string;
@@ -471,7 +471,7 @@ export interface Sym {
 }
 
 /** Exact .NET full type names (with `-N` arity suffix for generics) for bundled stub types in `DotNet.Types.ps1`. */
-export const DOTNET_FQN_MAP: Readonly<Record<string, string>> = {
+export const DOTNET_FQN_MAP: Readonly<Record<string, string>> = Object.assign(Object.create(null) as Record<string, string>, {
   string: 'System.String',
   char: 'System.Char',
   byte: 'System.Byte',
@@ -540,7 +540,7 @@ export const DOTNET_FQN_MAP: Readonly<Record<string, string>> = {
   webresponseobject: 'Microsoft.PowerShell.Commands.WebResponseObject',
   groupinfo: 'Microsoft.PowerShell.Commands.GroupInfo',
   genericmeasureinfo: 'Microsoft.PowerShell.Commands.GenericMeasureInfo',
-};
+});
 
 export interface AliasDecl {
   alias: string;
@@ -819,6 +819,7 @@ function extractFunctionAttrs(attrs: AttributeNode[]): {
   let supportsShouldProcess = false;
   let outputType: string | undefined;
   const aliases: string[] = [];
+  const seenAliases = new Set<string>();
   let isDeprecated = false;
 
   for (const attr of attrs) {
@@ -841,7 +842,13 @@ function extractFunctionAttrs(attrs: AttributeNode[]): {
     } else if (an === 'alias') {
       for (const arg of attr.args) {
         const s = stringLiteral(arg.value);
-        if (s) aliases.push(s);
+        if (s) {
+          const key = s.toLowerCase();
+          if (!seenAliases.has(key)) {
+            seenAliases.add(key);
+            aliases.push(s);
+          }
+        }
       }
     } else if (an === 'obsolete') {
       isDeprecated = true;
@@ -1098,7 +1105,14 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
     }
 
     if (node.kind === 'FunctionDecl' && node.name) {
-      const allAttrs = [...node.body.attributes, ...(node.body.paramBlock?.attributes ?? [])];
+      const seenAttrNodes = new Set<AttributeNode>(node.body.attributes);
+      const allAttrs: AttributeNode[] = [...node.body.attributes];
+      for (const a of node.body.paramBlock?.attributes ?? []) {
+        if (!seenAttrNodes.has(a)) {
+          seenAttrNodes.add(a);
+          allAttrs.push(a);
+        }
+      }
       const meta = extractFunctionAttrs(allAttrs);
       const rawParams = node.body.paramBlock ? node.body.paramBlock.params : node.headerParams;
       const params = rawParams.map((p) => extractParamInfo(p, doc.text));

@@ -440,14 +440,14 @@ export class Index {
 
   private ensureSubtypeMap(): Map<string, Sym[]> {
     if (!this.subtypeMap) {
-      this.subtypeMap = new Map();
+      const sets = new Map<string, Set<Sym>>();
       const addEdge = (baseKey: string, sub: Sym) => {
-        const list = this.subtypeMap!.get(baseKey);
-        if (list) {
-          if (!list.includes(sub)) list.push(sub);
-        } else {
-          this.subtypeMap!.set(baseKey, [sub]);
+        let set = sets.get(baseKey);
+        if (!set) {
+          set = new Set();
+          sets.set(baseKey, set);
         }
+        set.add(sub);
       };
       for (const s of this.types) {
         if (s.kind !== 'class' || !s.bases) continue;
@@ -457,6 +457,10 @@ export class Index {
           const dot = bk.lastIndexOf('.');
           if (dot >= 0) addEdge(bk.slice(dot + 1), s);
         }
+      }
+      this.subtypeMap = new Map();
+      for (const [k, set] of sets) {
+        this.subtypeMap.set(k, [...set]);
       }
     }
     return this.subtypeMap;

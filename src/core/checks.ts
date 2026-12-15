@@ -122,14 +122,14 @@ function buildSuppressionTable(doc: ScriptDoc, lineStarts: number[]): Map<number
   return map;
 }
 
-const PSSA_RULE_MAP: Record<string, ProblemCode> = {
+const PSSA_RULE_MAP: Record<string, ProblemCode> = Object.assign(Object.create(null) as Record<string, ProblemCode>, {
   psuseapprovedverbs: 'unapproved-verb',
   psavoidusingcmdletaliases: 'alias-usage',
   psusedeclaredvarsmorethanassignments: 'unused-variable',
   pspossibleincorrectcomparisonwithnull: 'null-on-right',
   psavoidusingemptycatchblock: 'empty-catch',
   psavoidusingplaintextforpassword: 'plaintext-password',
-};
+});
 
 interface ScopedSuppression {
   code: ProblemCode;
@@ -144,7 +144,8 @@ function collectAttributeSuppressions(doc: ScriptDoc): ScopedSuppression[] {
       if (normalizeAttributeName(attr.name) !== 'suppressmessage') continue;
       const first = attr.args[0]?.value;
       if (first?.kind === 'LiteralExpr' && typeof first.value === 'string') {
-        const mapped = PSSA_RULE_MAP[first.value.toLowerCase()];
+        const ruleKey = first.value.toLowerCase();
+        const mapped = Object.hasOwn(PSSA_RULE_MAP, ruleKey) ? PSSA_RULE_MAP[ruleKey] : undefined;
         if (mapped) out.push({ code: mapped, start: scopeStart, end: scopeEnd });
       }
     }
@@ -198,7 +199,7 @@ function editDistance(a: string, b: string): number {
 
 export function suggestApprovedVerb(verb: string): string | undefined {
   const lower = verb.toLowerCase();
-  if (VERB_SYNONYMS[lower]) return VERB_SYNONYMS[lower];
+  if (Object.hasOwn(VERB_SYNONYMS, lower)) return VERB_SYNONYMS[lower];
   let best: string | undefined;
   let bestDist = 3;
   for (const v of APPROVED_VERBS) {
@@ -310,11 +311,7 @@ export function checkDoc(
         hi = mid - 1;
       }
     }
-    if (idx < 0 || prefixMaxEnd[idx] < start) return false;
-    for (let i = idx; i >= 0 && prefixMaxEnd[i] >= start; i--) {
-      if (intervals[i].end >= start) return true;
-    }
-    return false;
+    return idx >= 0 && prefixMaxEnd[idx] >= start;
   };
 
   const report = (code: ProblemCode, start: number, end: number, message: string, suggestion?: string) => {

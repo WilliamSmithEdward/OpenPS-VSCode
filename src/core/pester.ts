@@ -356,11 +356,15 @@ function extractStackLocation(body: string): { file?: string; line?: number } {
       const lineMatch = /:\s*(?:line\s+)?(\d+)\s*$/i.exec(rest);
       if (lineMatch && lineMatch.index > 0) {
         const file = rest.slice(0, lineMatch.index).trim();
-        if (file) return { file, line: Math.max(1, Number(lineMatch[1])) };
+        const ln = Number(lineMatch[1]);
+        if (file && Number.isSafeInteger(ln) && ln >= 1) return { file, line: ln };
       }
     }
     const m2 = /\bat\s+line\s+(\d+)\s+in\s+([^\r\n]+)/i.exec(rawLine);
-    if (m2) return { file: m2[2].trim(), line: Math.max(1, Number(m2[1])) };
+    if (m2) {
+      const ln = Number(m2[1]);
+      if (Number.isSafeInteger(ln) && ln >= 1) return { file: m2[2].trim(), line: ln };
+    }
   }
   return {};
 }
@@ -435,7 +439,11 @@ export function parseJaCoCoXml(xml: string): Map<string, CoverageLine[]> {
         const nr = xmlAttr(lineEl.attrs, 'nr');
         const ci = xmlAttr(lineEl.attrs, 'ci');
         if (nr !== undefined && ci !== undefined) {
-          lines.push({ line: Number(nr) - 1, hits: Number(ci) });
+          const nrNum = Number(nr);
+          const ciNum = Number(ci);
+          if (Number.isSafeInteger(nrNum) && nrNum >= 1 && Number.isFinite(ciNum) && ciNum >= 0) {
+            lines.push({ line: nrNum - 1, hits: Math.floor(ciNum) });
+          }
         }
       }
       if (lines.length > 0) map.set(fullKey, lines);

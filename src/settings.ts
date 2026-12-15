@@ -48,6 +48,8 @@ const RULE_DESCRIPTIONS: Record<ProblemCode, string> = {
 
 const ALLOWED_PICKER_COMMANDS = new Set(['openps.selectRuntime', 'openps.selectTargetVersion']);
 const RESTRICTED_KEYS = new Set(['powershell.executable', 'pester.command', 'scriptAnalyzer.command']);
+const ALLOWED_SEVERITIES = new Set(['error', 'warning', 'information', 'hint', 'off']);
+const ALLOWED_DIAG_CODES = new Set<string>(DIAGNOSTIC_CODES);
 
 export const SECTIONS: Section[] = [
   {
@@ -359,29 +361,60 @@ export function registerSettingsPage(): SettingsController {
         } else if (msg.type === 'set' && typeof msg.key === 'string') {
           const meta = KNOWN_KEYS.get(msg.key);
           if (!meta) return;
-          let nextVal = msg.value;
-          if (meta.type === 'number') {
-            const num = Number(nextVal);
+          let nextVal: unknown;
+          if (meta.type === 'boolean') {
+            if (typeof msg.value !== 'boolean') { postState(); return; }
+            nextVal = msg.value;
+          } else if (meta.type === 'number') {
+            const num = typeof msg.value === 'number' ? msg.value : Number(msg.value);
             if (!Number.isFinite(num)) { postState(); return; }
             nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
-          } else if (meta.type === 'stringArray' && Array.isArray(nextVal)) {
-            let cleaned = [...new Set(nextVal.map((x) => String(x).trim()).filter(Boolean))];
+          } else if (meta.type === 'enum') {
+            if (typeof msg.value !== 'string' || !meta.options?.some((o) => o.value === msg.value)) {
+              postState();
+              return;
+            }
+            nextVal = msg.value;
+          } else if (meta.type === 'string') {
+            if (typeof msg.value !== 'string') { postState(); return; }
+            if (msg.key === 'powershell.targetVersion') {
+              const trimmed = msg.value.trim();
+              if (!/^(\d+\.\d+)?$/.test(trimmed)) {
+                void vscode.window.showWarningMessage(vscode.l10n.t('Target version must be empty or major.minor (for example 7.4 or 5.1).'));
+                postState();
+                return;
+              }
+              nextVal = trimmed;
+            } else {
+              nextVal = msg.value;
+            }
+          } else if (meta.type === 'stringArray') {
+            if (!Array.isArray(msg.value)) { postState(); return; }
+            let cleaned = [...new Set(
+              msg.value
+                .filter((x): x is string => typeof x === 'string')
+                .map((x) => x.trim())
+                .filter(Boolean),
+            )];
             if (msg.key === 'todo.keywords') {
               cleaned = cleaned.filter((x) => /^\w+$/.test(x));
             }
             nextVal = cleaned;
-          } else if (msg.key === 'powershell.targetVersion') {
-            const trimmed = String(nextVal ?? '').trim();
-            if (!/^(\d+\.\d+)?$/.test(trimmed)) {
-              void vscode.window.showWarningMessage(vscode.l10n.t('Target version must be empty or major.minor (for example 7.4 or 5.1).'));
+          } else if (meta.type === 'severityMap') {
+            if (!msg.value || typeof msg.value !== 'object' || Array.isArray(msg.value)) {
               postState();
               return;
             }
-            nextVal = trimmed;
-          } else if (meta.type === 'severityMap' && nextVal && typeof nextVal === 'object') {
-            if (Object.keys(nextVal as Record<string, unknown>).length === 0) {
-              nextVal = undefined;
+            const cleanMap: Record<string, string> = {};
+            for (const [k, v] of Object.entries(msg.value as Record<string, unknown>)) {
+              if (ALLOWED_DIAG_CODES.has(k) && typeof v === 'string' && ALLOWED_SEVERITIES.has(v)) {
+                cleanMap[k] = v;
+              }
             }
+            nextVal = Object.keys(cleanMap).length === 0 ? undefined : cleanMap;
+          } else {
+            postState();
+            return;
           }
           const folder = activeFolder();
           const wantWorkspace = scope === 'workspace' && Boolean(vscode.workspace.workspaceFolders?.length);
@@ -693,7 +726,10 @@ function renderHtml(nonce: string): string {
             chip.textContent = entry;
             const x = document.createElement('button');
             x.textContent = '\u00D7';
-            x.onclick = () => { arr.splice(idx, 1); vscode.postMessage({ type: 'set', key: item.key, value: arr }); };
+            x.onclick = () => {
+              const nextArr = arr.filter((_, i) => i !== idx);
+              vscode.postMessage({ type: 'set', key: item.key, value: nextArr });
+            };
             chip.appendChild(x);
             chips.appendChild(chip);
           });

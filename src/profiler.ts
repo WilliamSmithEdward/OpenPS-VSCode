@@ -90,6 +90,7 @@ export function registerProfiler(): ProfilerController {
   let byFullPath = new Map<string, ProfileFunction[]>();
   let byBaseName = new Map<string, ProfileFunction[]>();
   let order: 'inclusive' | 'self' = 'inclusive';
+  let profileTicket = 0;
   let disposed = false;
 
   const indexProfilePaths = (data: ProfileData | undefined) => {
@@ -175,8 +176,10 @@ export function registerProfiler(): ProfilerController {
     void vscode.commands.executeCommand('setContext', 'openps.profileOrder', order);
   };
 
-  const applyProfile = (parsed: ProfileData): boolean => {
+  const applyProfile = (parsed: ProfileData, expectedTicket?: number): boolean => {
     if (disposed) return false;
+    if (expectedTicket !== undefined && expectedTicket !== profileTicket) return false;
+    if (expectedTicket === undefined) profileTicket++;
     current = parsed;
     indexProfilePaths(parsed);
     setContext();
@@ -252,17 +255,24 @@ export function registerProfiler(): ProfilerController {
       openLabel: vscode.l10n.t('Open Profile'),
     });
     if (!picked?.[0]) return;
+    const ticket = ++profileTicket;
     try {
       const text = await readBoundedFileText(picked[0].fsPath, MAX_PROFILE_BYTES);
+      if (disposed || ticket !== profileTicket) return;
       if (text === undefined) {
         void vscode.window.showErrorMessage(vscode.l10n.t('Profile file exceeds the 32 MB size limit.'));
         return;
       }
-      if (!loadProfileText(text)) {
-        void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse profile file.'));
+      const parsed = parseProfileJson(text);
+      if (!parsed || !applyProfile(parsed, ticket)) {
+        if (!disposed && ticket === profileTicket) {
+          void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse profile file.'));
+        }
       }
     } catch (err) {
-      void vscode.window.showErrorMessage(vscode.l10n.t('Could not read profile file: {0}', String(err)));
+      if (!disposed && ticket === profileTicket) {
+        void vscode.window.showErrorMessage(vscode.l10n.t('Could not read profile file: {0}', String(err)));
+      }
     }
   });
 
@@ -283,11 +293,17 @@ export function registerProfiler(): ProfilerController {
       return;
     }
 
+    // Cancel any overlapping profiler run so concurrent runs do not skew timings or clobber newer results
+    const ticket = ++profileTicket;
+    for (const prevProc of [...activeProcs]) killProcessTree(prevProc);
+
     const doc = await vscode.workspace.openTextDocument(uri);
+    if (disposed || ticket !== profileTicket) return;
     if (doc.isDirty) await doc.save();
+    if (disposed || ticket !== profileTicket) return;
 
     const rt = await resolvePowerShellExecutable(uri);
-    if (disposed) return;
+    if (disposed || ticket !== profileTicket) return;
     if (!rt) {
       void vscode.window.showErrorMessage(vscode.l10n.t('No PowerShell runtime found. Configure openps.powershell.executable.'));
       return;
@@ -357,14 +373,14 @@ export function registerProfiler(): ProfilerController {
         },
       );
 
-      if (disposed || cancelled) return;
+      if (disposed || cancelled || ticket !== profileTicket) return;
       try {
         const jsonText = await readBoundedFileText(outPath, MAX_PROFILE_BYTES);
-        if (disposed) return;
+        if (disposed || ticket !== profileTicket) return;
         const parsed = jsonText ? parseProfileJson(jsonText) : undefined;
-        if (parsed && parsed.functions.length > 0 && applyProfile(parsed)) {
+        if (parsed && parsed.functions.length > 0 && applyProfile(parsed, ticket)) {
           void vscode.commands.executeCommand('openps.profile.focus');
-        } else {
+        } else if (!disposed && ticket === profileTicket) {
           const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
           void vscode.window.showWarningMessage(
             detail
@@ -373,7 +389,7 @@ export function registerProfiler(): ProfilerController {
           );
         }
       } catch {
-        if (!disposed && !cancelled) {
+        if (!disposed && !cancelled && ticket === profileTicket) {
           const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
           void vscode.window.showWarningMessage(
             detail
@@ -403,6 +419,7 @@ export function registerProfiler(): ProfilerController {
   });
 
   const closeCmd = vscode.commands.registerCommand('openps.profile.close', () => {
+    profileTicket++;
     current = undefined;
     indexProfilePaths(undefined);
     setContext();

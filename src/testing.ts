@@ -122,24 +122,28 @@ export function registerTesting(workspace: Workspace): TestingController {
 
   const updateTestFile = async (uriStr: string): Promise<void> => {
     if (disposed) return;
-    pruneFileMeta(uriStr);
     const uri = vscode.Uri.parse(uriStr);
     if (uri.scheme !== 'file' || !isPesterTestFile(uri.fsPath) || !workspace.index.files.has(uriStr)) {
+      pruneFileMeta(uriStr);
       ctrl.items.delete(uriStr);
       return;
     }
     const open = await workspace.getDocByUri(uriStr);
     if (disposed) return;
     if (!open) {
+      pruneFileMeta(uriStr);
       ctrl.items.delete(uriStr);
       return;
     }
     const nodes = discoverPesterTests(open.doc);
     if (nodes.length === 0) {
+      pruneFileMeta(uriStr);
       ctrl.items.delete(uriStr);
       return;
     }
 
+    // Swap file metadata atomically after async read so concurrent runs never observe empty nodeLines/nodeFullNames
+    pruneFileMeta(uriStr);
     const fileItem = ctrl.createTestItem(uriStr, basename(uri.fsPath), uri);
     const fileItemIds: string[] = [];
     const addNodes = (parent: vscode.TestItem, list: PesterTestNode[]) => {
@@ -178,9 +182,6 @@ export function registerTesting(workspace: Workspace): TestingController {
     if (fullResyncNeeded) {
       fullResyncNeeded = false;
       pendingUris.clear();
-      nodeFullNames.clear();
-      nodeLines.clear();
-      itemIdsByFile.clear();
       const nextFileIds = new Set<string>();
       for (const [uriStr, info] of workspace.index.files) {
         if (disposed) return;
@@ -194,7 +195,10 @@ export function registerTesting(workspace: Workspace): TestingController {
       const existing: string[] = [];
       ctrl.items.forEach((it) => existing.push(it.id));
       for (const id of existing) {
-        if (!nextFileIds.has(id)) ctrl.items.delete(id);
+        if (!nextFileIds.has(id)) {
+          pruneFileMeta(id);
+          ctrl.items.delete(id);
+        }
       }
     } else if (pendingUris.size > 0) {
       const batch = [...pendingUris];
@@ -527,6 +531,7 @@ export function registerTesting(workspace: Workspace): TestingController {
 
         try {
           const xml = await readBoundedFileText(xmlOut, MAX_PESTER_XML_BYTES);
+          if (disposed) return;
           if (!xml) throw new Error('Pester XML missing or exceeds size limit');
           const cases = parsePesterXml(xml);
           // Pre-index dot-separated suffixes of `leafByFullName` so unmatched cases never scan O(cases * leaves)
@@ -619,7 +624,7 @@ export function registerTesting(workspace: Workspace): TestingController {
           }
         } catch {
           // No XML output emitted: surface error on started items when not cancelled so Test Explorer doesn't hang
-          if (!token.isCancellationRequested && !run.token.isCancellationRequested) {
+          if (!disposed && !token.isCancellationRequested && !run.token.isCancellationRequested) {
             const errMsg = new vscode.TestMessage(
               stderrSummary.trim() || vscode.l10n.t('Pester did not produce test results. Ensure the Pester module is installed.'),
             );
@@ -632,6 +637,7 @@ export function registerTesting(workspace: Workspace): TestingController {
         if (withCoverage && covOut && !disposed && !token.isCancellationRequested && !run.token.isCancellationRequested) {
           try {
             const covXml = await readBoundedFileText(covOut, MAX_PESTER_XML_BYTES);
+            if (disposed) return;
             if (covXml) {
               const byFile = parseJaCoCoXml(covXml);
               // Build O(W) lookup tables once from indexed workspace files to avoid per-file findFiles storms
@@ -667,6 +673,7 @@ export function registerTesting(workspace: Workspace): TestingController {
                   const safeBase = basename(fileName.replace(/\\/g, '/')).replace(/[*?[\]{}]/g, '');
                   if (safeBase) {
                     const found = await vscode.workspace.findFiles(`**/${safeBase}`, workspace.findFilesExcludeGlob() ?? '**/node_modules/**', 1);
+                    if (disposed || token.isCancellationRequested || run.token.isCancellationRequested) break;
                     if (found.length > 0) fileUri = found[0];
                   }
                 }
@@ -694,14 +701,18 @@ export function registerTesting(workspace: Workspace): TestingController {
     }
   };
 
-  const debugPesterItems = async (items: readonly vscode.TestItem[], exclude?: readonly vscode.TestItem[]) => {
-    if (disposed) return;
+  const debugPesterItems = async (
+    items: readonly vscode.TestItem[],
+    exclude?: readonly vscode.TestItem[],
+    token?: vscode.CancellationToken,
+  ) => {
+    if (disposed || token?.isCancellationRequested) return;
     if (!vscode.workspace.isTrusted) {
       void vscode.window.showWarningMessage(vscode.l10n.t('OpenPS cannot debug Pester tests in an untrusted workspace.'));
       return;
     }
     await saveDirtyPowerShellDocs();
-    if (disposed) return;
+    if (disposed || token?.isCancellationRequested) return;
 
     const excludedIds = new Set<string>((exclude ?? []).map((e) => e.id));
     const targetFiles = new Set<string>();
@@ -758,7 +769,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       activeTempDirs.delete(debugDir);
       void removeTempDirAsync(debugDir);
     };
-    if (disposed) {
+    if (disposed || token?.isCancellationRequested) {
       cleanupRunner();
       return;
     }
@@ -789,7 +800,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       cleanupRunner();
       return;
     }
-    if (disposed) {
+    if (disposed || token?.isCancellationRequested) {
       cleanupRunner();
       return;
     }
@@ -840,14 +851,14 @@ export function registerTesting(workspace: Workspace): TestingController {
   const debugProfile = ctrl.createRunProfile(
     vscode.l10n.t('Debug Pester Tests'),
     vscode.TestRunProfileKind.Debug,
-    async (req) => {
+    async (req, tok) => {
       const items: vscode.TestItem[] = [];
       if (req.include && req.include.length > 0) {
         items.push(...req.include);
       } else {
         ctrl.items.forEach((it) => items.push(it));
       }
-      await debugPesterItems(items, req.exclude);
+      await debugPesterItems(items, req.exclude, tok);
     },
     false,
   );
