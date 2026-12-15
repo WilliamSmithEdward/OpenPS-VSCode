@@ -179,11 +179,10 @@ export function findRootHashtable(doc: ScriptDoc): HashtableExpr | undefined {
   return undefined;
 }
 
-function parseRequiredModules(expr: Expr | undefined, text: string): RequiredModuleRef[] {
+function parseRequiredModules(expr: Expr | undefined, starts: number[]): RequiredModuleRef[] {
   const out: RequiredModuleRef[] = [];
   const items = flattenArrayExprs(expr);
   if (items.length === 0) return out;
-  const starts = buildLineStarts(text);
   for (const item of items) {
     const s = stringVal(item);
     if (s) {
@@ -249,6 +248,7 @@ export function parseManifestDoc(doc: ScriptDoc, fileName: string): ManifestInfo
     tags: [],
   };
 
+  let cachedLineStarts: number[] | undefined;
   for (const entry of ht.entries) {
     const k = entry.key.toLowerCase();
     switch (k) {
@@ -304,7 +304,8 @@ export function parseManifestDoc(doc: ScriptDoc, fileName: string): ManifestInfo
         info.typesToProcess = stringList(entry.value);
         break;
       case 'requiredmodules':
-        info.requiredModules = parseRequiredModules(entry.value, doc.text);
+        if (!cachedLineStarts) cachedLineStarts = buildLineStarts(doc.text);
+        info.requiredModules = parseRequiredModules(entry.value, cachedLineStarts);
         break;
       case 'privatedata': {
         const pd = unwrapExpr(entry.value);

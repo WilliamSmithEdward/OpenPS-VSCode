@@ -4,7 +4,7 @@
  * Supports OpenPS JSON and Speedscope JSON (`sampled` and `evented`) profiles.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -13,7 +13,20 @@ import { walk } from './core/ast';
 import { parse } from './core/parser';
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson, type ProfileCaller, type ProfileData, type ProfileFunction } from './core/profile';
 import { stripClixml } from './core/runtime';
-import { activeFolder, attachExitGrace, killProcessTree, psFileOf, removeTempDirSync, resolvePowerShellExecutable } from './launchpad';
+import {
+  activeFolder,
+  attachExitGrace,
+  killProcessTree,
+  psFileOf,
+  readBoundedFileText,
+  removeTempDirAsync,
+  removeTempDirSync,
+  resolvePowerShellExecutable,
+} from './launchpad';
+
+const MAX_PROFILE_BYTES = 32 * 1024 * 1024;
+const MAX_DECORATIONS_PER_EDITOR = 500;
+const MAX_CALLERS_SHOWN = 200;
 
 const EXECUTABLE_STMT_KINDS = new Set([
   'ExprStmt', 'PipelineStmt', 'PipelineChainStmt', 'AssignStmt',
@@ -74,8 +87,27 @@ export function registerProfiler(): ProfilerController {
   const activeProcs = new Set<ChildProcess>();
   const activeTempDirs = new Set<string>();
   let current: ProfileData | undefined;
+  let byFullPath = new Map<string, ProfileFunction[]>();
+  let byBaseName = new Map<string, ProfileFunction[]>();
   let order: 'inclusive' | 'self' = 'inclusive';
   let disposed = false;
+
+  const indexProfilePaths = (data: ProfileData | undefined) => {
+    byFullPath = new Map();
+    byBaseName = new Map();
+    if (!data) return;
+    for (const fn of data.functions) {
+      if (!fn.file) continue;
+      const full = normFsPath(fn.file);
+      const fl = byFullPath.get(full);
+      if (fl) fl.push(fn);
+      else byFullPath.set(full, [fn]);
+      const base = basename(fn.file).toLowerCase();
+      const bl = byBaseName.get(base);
+      if (bl) bl.push(fn);
+      else byBaseName.set(base, [fn]);
+    }
+  };
 
   const hotDec = vscode.window.createTextEditorDecorationType({
     after: {
@@ -103,20 +135,23 @@ export function registerProfiler(): ProfilerController {
       const editorFull = editor.document.uri.scheme === 'file' ? normFsPath(editor.document.uri.fsPath) : '';
       const base = basename(editor.document.uri.fsPath).toLowerCase();
 
-      // Prefer exact full-path matches when profile records absolute paths; fallback to basename
-      const hasFullMatch = editorFull !== '' && current.functions.some((f) => f.file && normFsPath(f.file) === editorFull);
+      // Prefer exact full-path matches when profile records absolute paths; fallback to basename (O(1) pre-indexed lookup)
+      const matchedFns = (editorFull !== '' ? byFullPath.get(editorFull) : undefined) ?? byBaseName.get(base) ?? [];
 
       const hot: vscode.DecorationOptions[] = [];
       const cool: vscode.DecorationOptions[] = [];
       const summary: string[] = [];
+      const seenLines = new Set<number>();
 
-      for (const fn of current.functions) {
-        if (!fn.file) continue;
-        const matches = hasFullMatch
-          ? normFsPath(fn.file) === editorFull
-          : basename(fn.file).toLowerCase() === base;
-        if (!matches) continue;
+      // Keep highest-cost entry per line and cap per editor so giant profiles never stall renderer layout
+      const sortedFns = matchedFns.length > 1
+        ? [...matchedFns].sort((a, b) => (order === 'self' ? b.selfUs - a.selfUs : b.inclusiveUs - a.inclusiveUs))
+        : matchedFns;
+      for (const fn of sortedFns) {
+        if (seenLines.size >= MAX_DECORATIONS_PER_EDITOR) break;
         const line = Math.max(0, Math.min(fn.line > 0 ? fn.line - 1 : 0, editor.document.lineCount - 1));
+        if (seenLines.has(line)) continue;
+        seenLines.add(line);
         const endPos = editor.document.lineAt(line).range.end;
         const us = order === 'self' ? fn.selfUs : fn.inclusiveUs;
         const share = current.totalUs > 0 ? (us / current.totalUs) * 100 : 0;
@@ -140,15 +175,21 @@ export function registerProfiler(): ProfilerController {
     void vscode.commands.executeCommand('setContext', 'openps.profileOrder', order);
   };
 
-  const loadProfileText = (text: string): boolean => {
+  const applyProfile = (parsed: ProfileData): boolean => {
     if (disposed) return false;
-    const parsed = parseProfileJson(text);
-    if (!parsed) return false;
     current = parsed;
+    indexProfilePaths(parsed);
     setContext();
     emitter.fire(undefined);
     updateDecorations();
     return true;
+  };
+
+  const loadProfileText = (text: string): boolean => {
+    if (disposed) return false;
+    const parsed = parseProfileJson(text);
+    if (!parsed) return false;
+    return applyProfile(parsed);
   };
 
   const provider: vscode.TreeDataProvider<ProfileRow> = {
@@ -196,7 +237,7 @@ export function registerProfiler(): ProfilerController {
           .map((fn): ProfileRow => ({ kind: 'fn', fn }));
       }
       if (row.kind === 'fn') {
-        return row.fn.callers.map((caller): ProfileRow => ({ kind: 'caller', caller }));
+        return row.fn.callers.slice(0, MAX_CALLERS_SHOWN).map((caller): ProfileRow => ({ kind: 'caller', caller }));
       }
       return [];
     },
@@ -212,7 +253,11 @@ export function registerProfiler(): ProfilerController {
     });
     if (!picked?.[0]) return;
     try {
-      const text = await readFile(picked[0].fsPath, 'utf8');
+      const text = await readBoundedFileText(picked[0].fsPath, MAX_PROFILE_BYTES);
+      if (text === undefined) {
+        void vscode.window.showErrorMessage(vscode.l10n.t('Profile file exceeds the 32 MB size limit.'));
+        return;
+      }
       if (!loadProfileText(text)) {
         void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse profile file.'));
       }
@@ -314,10 +359,10 @@ export function registerProfiler(): ProfilerController {
 
       if (disposed || cancelled) return;
       try {
-        const jsonText = await readFile(outPath, 'utf8');
+        const jsonText = await readBoundedFileText(outPath, MAX_PROFILE_BYTES);
         if (disposed) return;
-        const parsed = parseProfileJson(jsonText);
-        if (parsed && parsed.functions.length > 0 && loadProfileText(jsonText)) {
+        const parsed = jsonText ? parseProfileJson(jsonText) : undefined;
+        if (parsed && parsed.functions.length > 0 && applyProfile(parsed)) {
           void vscode.commands.executeCommand('openps.profile.focus');
         } else {
           const detail = stripClixml(stderrOut).trim().split(/\r?\n/, 1)[0];
@@ -339,7 +384,7 @@ export function registerProfiler(): ProfilerController {
       }
     } finally {
       activeTempDirs.delete(runDir);
-      await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+      await removeTempDirAsync(runDir);
     }
   });
 
@@ -359,6 +404,7 @@ export function registerProfiler(): ProfilerController {
 
   const closeCmd = vscode.commands.registerCommand('openps.profile.close', () => {
     current = undefined;
+    indexProfilePaths(undefined);
     setContext();
     emitter.fire(undefined);
     updateDecorations();
@@ -382,6 +428,8 @@ export function registerProfiler(): ProfilerController {
       vscode.window.onDidChangeVisibleTextEditors(() => updateDecorations()),
       new vscode.Disposable(() => {
         disposed = true;
+        current = undefined;
+        indexProfilePaths(undefined);
         shown.clear();
         for (const p of activeProcs) killProcessTree(p);
         activeProcs.clear();

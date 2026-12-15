@@ -2246,18 +2246,30 @@ export class Service {
   }
 
   private findFollowingFunction(open: OpenDoc, offset: number): FunctionDecl | undefined {
+    const text = open.doc.text;
+    let firstCode = offset;
+    while (firstCode < text.length) {
+      const c = text.charCodeAt(firstCode);
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        firstCode++;
+      } else if (c === 35 && text.charCodeAt(firstCode + 1) === 62) {
+        firstCode += 2;
+      } else {
+        break;
+      }
+    }
     let found: FunctionDecl | undefined;
     walk(open.doc.root, (n) => {
-      if (n.end < offset) return false;
-      if (n.kind === 'FunctionDecl' && n.start >= offset && (!found || n.start < found.start)) {
-        const gap = open.doc.text.slice(offset, n.start);
-        if (/^(?:\s|#\>)*$/.test(gap)) found = n;
+      if (found || n.end < firstCode || n.start > firstCode) return false;
+      if (n.kind === 'FunctionDecl' && n.start === firstCode) {
+        found = n;
+        return false;
       }
       return;
     });
     if (found) return found;
     // Bounded 8 KB lookahead when typing an unclosed `<#` directly above a function
-    const tail = open.doc.text.slice(offset, offset + 8192).replace(/^\s*(?:#>)?\s*/, '');
+    const tail = text.slice(firstCode, firstCode + 8192);
     if (/^(?:function|filter|workflow|configuration)\b/i.test(tail)) {
       const sub = parse(tail, open.doc.uri);
       const first = sub.root.statements[0];

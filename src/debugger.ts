@@ -6,7 +6,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -15,11 +15,23 @@ import * as vscode from 'vscode';
 import { buildDebugBootstrap, toLocalPath, toRemotePath, type PathMapping } from './core/dap';
 import { parse } from './core/parser';
 import { stripClixml } from './core/runtime';
-import { activeFolder, attachExitGrace, killProcessTree, psFileOf, removeTempDirSync, resolvePowerShellExecutable } from './launchpad';
+import {
+  activeFolder,
+  attachExitGrace,
+  killProcessTree,
+  psFileOf,
+  readBoundedFileText,
+  removeTempDirSync,
+  resolvePowerShellExecutable,
+} from './launchpad';
 import type { Workspace } from './workspace';
 
 const MAX_BRIDGE_BUF_BYTES = 4 * 1024 * 1024;
+const MAX_PREAUTH_SOCKETS = 8;
+const MAX_CONSOLE_OUTPUT_CHARS = 4 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const PREAUTH_SOCKET_TIMEOUT_MS = 5_000;
+const MAX_ENTRY_SCAN_BYTES = 2 * 1024 * 1024;
 
 function normBpKey(p: string): string {
   const full = resolve(p);
@@ -36,7 +48,8 @@ const NON_EXEC_DECL_KINDS = new Set(['FunctionDecl', 'ClassDecl', 'EnumDecl', 'U
 /** Finds the 1-based line number of the first executable statement in `scriptPath` for `stopOnEntry`. */
 async function findFirstExecutableLine(scriptPath: string): Promise<number> {
   try {
-    const text = await readFile(scriptPath, 'utf8');
+    const text = await readBoundedFileText(scriptPath, MAX_ENTRY_SCAN_BYTES);
+    if (!text) return 1;
     const doc = parse(text, scriptPath);
     const allStmts = doc.root.statements.length > 0
       ? doc.root.statements
@@ -88,8 +101,11 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
   private socket: Socket | undefined;
   private readonly openSockets = new Set<Socket>();
   private authenticated = false;
+  private paused = false;
   private terminated = false;
   private disposed = false;
+  private outputCharsSent = 0;
+  private outputTruncatedNoticed = false;
   private bridgeExitCode: number | undefined;
   private sessionToken = '';
   private tempDir: string | undefined;
@@ -129,6 +145,21 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
 
   private event(name: string, body?: Record<string, unknown>): void {
     this.emit({ type: 'event', event: name, body });
+  }
+
+  private emitOutput(category: 'stdout' | 'stderr' | 'console', text: string): void {
+    if (!text || this.disposed) return;
+    if (this.outputCharsSent >= MAX_CONSOLE_OUTPUT_CHARS) {
+      if (!this.outputTruncatedNoticed) {
+        this.outputTruncatedNoticed = true;
+        this.event('output', { category: 'console', output: '\n[OpenPS debugger output truncated after 4 MB]\n' });
+      }
+      return;
+    }
+    const rem = MAX_CONSOLE_OUTPUT_CHARS - this.outputCharsSent;
+    const chunk = text.length > rem ? text.slice(0, rem) : text;
+    this.outputCharsSent += chunk.length;
+    this.event('output', { category, output: chunk });
   }
 
   private emitTerminated(): void {
@@ -264,7 +295,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
           });
           return;
         }
-        if (ref >= 100 && this.authenticated) {
+        if (ref >= 100 && this.authenticated && this.paused) {
           const id = this.evalCounter++;
           const timer = setTimeout(() => {
             const pending = this.pendingExpands.get(id);
@@ -283,7 +314,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
 
       case 'evaluate': {
         const expr = String(req.arguments?.expression ?? '').trim();
-        if (!expr || !this.authenticated) {
+        if (!expr || !this.authenticated || !this.paused) {
           this.respond(req, undefined, 'Debugger is not paused.');
           return;
         }
@@ -304,6 +335,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       case 'next':
       case 'stepIn':
       case 'stepOut':
+        this.paused = false;
         this.sendBridge({ cmd: req.command });
         this.respond(req, { allThreadsContinued: true });
         return;
@@ -360,7 +392,17 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       this.bridgeExitCode = undefined;
 
       this.server = createServer((sock) => {
+        // Reject connections once authenticated or if too many pre-auth sockets connect
+        if ((this.socket && this.authenticated) || this.openSockets.size >= MAX_PREAUTH_SOCKETS) {
+          sock.destroy();
+          return;
+        }
         this.openSockets.add(sock);
+        sock.setTimeout(PREAUTH_SOCKET_TIMEOUT_MS, () => {
+          if (sock !== this.socket || !this.authenticated) {
+            try { sock.destroy(); } catch { /* ignore */ }
+          }
+        });
         sock.on('error', () => {
           this.openSockets.delete(sock);
           try { sock.destroy(); } catch { /* ignore */ }
@@ -368,26 +410,32 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         sock.on('close', () => {
           this.openSockets.delete(sock);
           if (sock === this.socket) {
+            const unexpected = !this.disposed && !this.terminated && this.bridgeExitCode === undefined;
             this.socket = undefined;
             this.authenticated = false;
+            this.paused = false;
             this.failPendingRequests('Debug connection closed.');
+            if (unexpected) {
+              this.emitOutput('stderr', 'OpenPS debugger bridge closed unexpectedly.\n');
+              this.cleanup();
+              this.emitTerminated();
+            }
           }
         });
-        // Only allow a single authenticated debuggee socket
-        if (this.socket && this.authenticated) {
-          sock.destroy();
-          return;
-        }
         const decoder = new StringDecoder('utf8');
         let buf = '';
         sock.on('data', (chunk) => {
+          if (sock.destroyed || this.disposed) return;
           buf += decoder.write(chunk);
           if (buf.length > MAX_BRIDGE_BUF_BYTES) {
+            if (sock === this.socket) {
+              this.emitOutput('stderr', 'OpenPS debugger bridge message exceeded 4 MB limit.\n');
+            }
             sock.destroy();
             return;
           }
           let nl = buf.indexOf('\n');
-          while (nl >= 0) {
+          while (nl >= 0 && !sock.destroyed && !this.disposed) {
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
             if (line) this.handleBridgeEvent(sock, line);
@@ -397,8 +445,22 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       });
 
       await new Promise<void>((res, rej) => {
-        this.server!.once('error', rej);
-        this.server!.listen(0, '127.0.0.1', () => res());
+        const srv = this.server!;
+        const onErr = (e: Error) => {
+          srv.removeListener('close', onClose);
+          rej(e);
+        };
+        const onClose = () => {
+          srv.removeListener('error', onErr);
+          res();
+        };
+        srv.once('error', onErr);
+        srv.once('close', onClose);
+        srv.listen(0, '127.0.0.1', () => {
+          srv.removeListener('error', onErr);
+          srv.removeListener('close', onClose);
+          res();
+        });
       });
       if (this.disposed || this.terminated || !this.server) {
         this.cleanup();
@@ -485,19 +547,22 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         procFinalized = true;
         this.clearExitGrace?.();
         this.clearExitGrace = undefined;
+        if (this.proc === proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+          this.proc = undefined;
+        }
         const remOut = outDecoder.end();
-        if (remOut) this.event('output', { category: 'stdout', output: remOut });
+        if (remOut) this.emitOutput('stdout', remOut);
         const remErr = stripClixml(errDecoder.end());
-        if (remErr) this.event('output', { category: 'stderr', output: remErr });
+        if (remErr) this.emitOutput('stderr', remErr);
         this.event('exited', { exitCode: this.bridgeExitCode ?? code ?? 0 });
         this.cleanup();
         this.emitTerminated();
       };
 
-      proc.stdout?.on('data', (d: Buffer) => this.event('output', { category: 'stdout', output: outDecoder.write(d) }));
+      proc.stdout?.on('data', (d: Buffer) => this.emitOutput('stdout', outDecoder.write(d)));
       proc.stderr?.on('data', (d: Buffer) => {
         const txt = stripClixml(errDecoder.write(d));
-        if (txt) this.event('output', { category: 'stderr', output: txt.endsWith('\n') ? txt : `${txt}\n` });
+        if (txt) this.emitOutput('stderr', txt.endsWith('\n') ? txt : `${txt}\n`);
       });
       this.clearExitGrace = attachExitGrace(proc, (code) => finalizeProc(code));
       proc.on('close', (code) => finalizeProc(code));
@@ -544,13 +609,20 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         if (ev.event === 'hello' && ev.token === this.sessionToken) {
           this.authenticated = true;
           this.socket = sock;
+          sock.setTimeout(0);
           if (this.handshakeTimer) {
             clearTimeout(this.handshakeTimer);
             this.handshakeTimer = undefined;
           }
-          // Stop accepting additional bridge connections once the debuggee authenticates
+          // Stop accepting additional bridge connections and drop any unauthenticated peers immediately
           try { this.server?.close(); } catch { /* ignore */ }
           this.server = undefined;
+          for (const other of [...this.openSockets]) {
+            if (other !== sock) {
+              this.openSockets.delete(other);
+              try { other.destroy(); } catch { /* ignore */ }
+            }
+          }
           // Send initial breakpoints over TCP and start execution
           for (const bpGroup of this.pendingInitBps) {
             this.sendBridge({ cmd: 'setBreakpoints', file: bpGroup.file, breakpoints: bpGroup.breakpoints });
@@ -563,9 +635,13 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         return;
       }
 
-      if (sock !== this.socket) return;
+      if (sock !== this.socket) {
+        try { sock.destroy(); } catch { /* ignore */ }
+        return;
+      }
 
       if (ev.event === 'stopped') {
+        this.paused = true;
         this.lastStack = toArray(ev.stack);
         this.lastLocals = toArray(ev.locals);
         this.lastScriptVars = toArray(ev.scriptVars);
@@ -576,7 +652,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         });
       } else if (ev.event === 'output' && ev.text !== undefined) {
         const category = ev.category === 'stderr' ? 'stderr' : ev.category === 'console' ? 'console' : 'stdout';
-        this.event('output', { category, output: ev.text.endsWith('\n') ? ev.text : `${ev.text}\n` });
+        this.emitOutput(category, ev.text.endsWith('\n') ? ev.text : `${ev.text}\n`);
       } else if (ev.event === 'exited' && typeof ev.code === 'number') {
         this.bridgeExitCode = ev.code;
       } else if (ev.event === 'evalResult' && typeof ev.id === 'number') {
@@ -640,6 +716,7 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
     try { this.socket?.destroy(); } catch { /* ignore */ }
     this.socket = undefined;
     this.authenticated = false;
+    this.paused = false;
     try { this.server?.close(); } catch { /* ignore */ }
     this.server = undefined;
     if (this.tempDir) {

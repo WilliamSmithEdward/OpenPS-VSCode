@@ -74,6 +74,7 @@ function scanNode(
     fullPrefix: string;
     out: PesterTestNode[];
     seenIds: Set<string>;
+    nextSuffix: Map<string, number>;
   }
   const stack: Frame[] = [{
     node: root,
@@ -81,11 +82,12 @@ function scanNode(
     fullPrefix: initialFullPrefix,
     out: initialOut,
     seenIds: initialSeenIds,
+    nextSuffix: new Map<string, number>(),
   }];
   const kids: AstNode[] = [];
 
   while (stack.length > 0) {
-    const { node, prefix, fullPrefix, out, seenIds } = stack.pop()!;
+    const { node, prefix, fullPrefix, out, seenIds, nextSuffix } = stack.pop()!;
     if (node.kind === 'FunctionDecl' || node.kind === 'ClassDecl' || node.kind === 'EnumDecl') continue;
 
     if (node.kind === 'CommandExpr') {
@@ -94,9 +96,13 @@ function scanNode(
         const label = firstStringArg(node) ?? node.name;
         const baseId = prefix ? `${prefix} :: ${label}` : label;
         let id = baseId;
-        let suffix = 2;
-        while (seenIds.has(id)) {
-          id = `${baseId} #${suffix++}`;
+        if (seenIds.has(id)) {
+          let suffix = nextSuffix.get(baseId) ?? 2;
+          while (seenIds.has(`${baseId} #${suffix}`)) {
+            suffix++;
+          }
+          id = `${baseId} #${suffix}`;
+          nextSuffix.set(baseId, suffix + 1);
         }
         seenIds.add(id);
         const fullName = fullPrefix ? `${fullPrefix}.${label}` : label;
@@ -113,7 +119,7 @@ function scanNode(
           children,
         });
         if (body && lower !== 'it') {
-          stack.push({ node: body, prefix: id, fullPrefix: fullName, out: children, seenIds: new Set<string>() });
+          stack.push({ node: body, prefix: id, fullPrefix: fullName, out: children, seenIds: new Set<string>(), nextSuffix: new Map<string, number>() });
         }
         continue;
       }
@@ -121,11 +127,11 @@ function scanNode(
       for (let i = node.args.length - 1; i >= 0; i--) {
         const arg = node.args[i];
         if (arg.value?.kind === 'ScriptBlockExpr') {
-          stack.push({ node: arg.value.body, prefix, fullPrefix, out, seenIds });
+          stack.push({ node: arg.value.body, prefix, fullPrefix, out, seenIds, nextSuffix });
         }
       }
       if (node.nameExpr?.kind === 'ScriptBlockExpr') {
-        stack.push({ node: node.nameExpr.body, prefix, fullPrefix, out, seenIds });
+        stack.push({ node: node.nameExpr.body, prefix, fullPrefix, out, seenIds, nextSuffix });
       }
       continue;
     }
@@ -133,7 +139,7 @@ function scanNode(
     kids.length = 0;
     eachChild(node, (child) => kids.push(child));
     for (let i = kids.length - 1; i >= 0; i--) {
-      stack.push({ node: kids[i], prefix, fullPrefix, out, seenIds });
+      stack.push({ node: kids[i], prefix, fullPrefix, out, seenIds, nextSuffix });
     }
   }
 }
@@ -308,14 +314,34 @@ function extractExpectedActual(message: string | undefined): { expected?: string
       }
     }
   }
-  const m2 = /Expected:[ \t]*([^\r\n]+)\r?\n[ \t]*(?:Actual|But was):[ \t]*([^\r\n]+)/i.exec(message);
-  if (m2) return { expected: m2[1].trim(), actual: m2[2].trim() };
+  // Line-by-line scan for `Expected: ...\nActual: ...` (strictly O(N), zero backtracking)
+  const lines = message.split(/\r?\n/);
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const expM = /Expected:[ \t]*([^\r\n]+)/i.exec(lines[i]);
+    if (!expM) continue;
+    const actM = /^[ \t]*(?:Actual|But was):[ \t]*([^\r\n]+)/i.exec(lines[i + 1]);
+    if (actM) {
+      return { expected: expM[1].trim(), actual: actM[1].trim() };
+    }
+  }
   return {};
 }
 
-function xmlAttr(attrs: string, name: string): string | undefined {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const m = re.exec(attrs);
+type XmlAttrName = 'description' | 'name' | 'result' | 'success' | 'time' | 'message' | 'nr' | 'ci';
+
+const XML_ATTR_RES: Record<XmlAttrName, RegExp> = {
+  description: /\bdescription\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  name: /\bname\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  result: /\bresult\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  success: /\bsuccess\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  time: /\btime\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  message: /\bmessage\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  nr: /\bnr\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+  ci: /\bci\s*=\s*(?:"([^"]*)"|'([^']*)')/i,
+};
+
+function xmlAttr(attrs: string, name: XmlAttrName): string | undefined {
+  const m = XML_ATTR_RES[name].exec(attrs);
   return m ? (m[1] ?? m[2] ?? '') : undefined;
 }
 

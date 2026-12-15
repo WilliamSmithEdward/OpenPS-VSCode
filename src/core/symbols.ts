@@ -972,6 +972,7 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
   };
 
   const addSym = (raw: Omit<Sym, 'nameLine' | 'nameCol' | 'nameEndLine' | 'nameEndCol'>) => {
+    if (!raw.name) return;
     const sPos = posOfOffset(lineStarts, raw.nameStart);
     const ePos = posOfOffset(lineStarts, raw.nameEnd);
     const sym: Sym = {
@@ -1012,6 +1013,7 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
   // Top-level script parameters
   if (doc.root.paramBlock) {
     for (const p of doc.root.paramBlock.params) {
+      if (!p.name) continue;
       const info = extractParamInfo(p, doc.text);
       addSym({
         kind: 'parameter',
@@ -1040,7 +1042,7 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
       if (cur.kind === 'CastExpr') explicitType = normalizeTypeName(cur.type.text);
       cur = cur.expr;
     }
-    if (cur.kind !== 'VarExpr') return;
+    if (cur.kind !== 'VarExpr' || !cur.name) return;
     const v = cur;
     const scopeLower = v.scope?.toLowerCase();
     const isScriptOrGlobal = scopeLower === 'script' || scopeLower === 'global';
@@ -1161,6 +1163,7 @@ export function extractSymbols(doc: ScriptDoc, isStub = false): FileInfo {
       });
 
       for (const prop of node.properties) {
+        if (!prop.name) continue;
         addSym({
           kind: 'property',
           name: prop.name,

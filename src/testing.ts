@@ -7,8 +7,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -22,10 +21,20 @@ import {
   type PesterTestNode,
 } from './core/pester';
 import { escapePsSingle, stripClixml } from './core/runtime';
-import { activeFolder, attachExitGrace, killProcessTree, removeTempDirSync, resolvePowerShellExecutable } from './launchpad';
+import {
+  activeFolder,
+  attachExitGrace,
+  killProcessTree,
+  readBoundedFileText,
+  removeTempDirAsync,
+  removeTempDirSync,
+  resolvePowerShellExecutable,
+} from './launchpad';
 import type { Workspace } from './workspace';
 
 const VALID_VERBOSITY = new Set(['None', 'Normal', 'Detailed', 'Diagnostic']);
+const MAX_PESTER_XML_BYTES = 32 * 1024 * 1024;
+const MAX_TEST_OUTPUT_CHARS = 2 * 1024 * 1024;
 
 /** Linear-time matcher for Pester `-ForEach` / `-TestCases` templates like `"adds <A> and <B>"` (zero backtracking). */
 function buildTemplateMatcher(template: string): ((candidate: string) => boolean) | undefined {
@@ -88,6 +97,7 @@ export function registerTesting(workspace: Workspace): TestingController {
   const ctrl = vscode.tests.createTestController('openps.tests', vscode.l10n.t('OpenPS Pester Tests'));
   const nodeFullNames = new Map<string, string>();
   const nodeLines = new Map<string, { file: string; line: number }>();
+  const itemIdsByFile = new Map<string, string[]>();
   const detailedCoverage = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
   const activeProcs = new Set<ChildProcess>();
   const activeTempDirs = new Set<string>();
@@ -101,13 +111,13 @@ export function registerTesting(workspace: Workspace): TestingController {
   let disposed = false;
 
   const pruneFileMeta = (uriStr: string) => {
-    const prefix = `${uriStr}::`;
-    for (const key of [...nodeFullNames.keys()]) {
-      if (key.startsWith(prefix)) nodeFullNames.delete(key);
+    const ids = itemIdsByFile.get(uriStr);
+    if (!ids) return;
+    for (const key of ids) {
+      nodeFullNames.delete(key);
+      nodeLines.delete(key);
     }
-    for (const key of [...nodeLines.keys()]) {
-      if (key.startsWith(prefix)) nodeLines.delete(key);
-    }
+    itemIdsByFile.delete(uriStr);
   };
 
   const updateTestFile = async (uriStr: string): Promise<void> => {
@@ -131,12 +141,14 @@ export function registerTesting(workspace: Workspace): TestingController {
     }
 
     const fileItem = ctrl.createTestItem(uriStr, basename(uri.fsPath), uri);
+    const fileItemIds: string[] = [];
     const addNodes = (parent: vscode.TestItem, list: PesterTestNode[]) => {
       for (const n of list) {
         const itemId = `${uriStr}::${n.id}`;
         const item = ctrl.createTestItem(itemId, n.name, uri);
         const range = workspace.rangeOf(open, n.span);
         item.range = range;
+        fileItemIds.push(itemId);
         nodeFullNames.set(itemId, n.fullName);
         nodeLines.set(itemId, { file: uri.fsPath, line: range.start.line + 1 });
         addNodes(item, n.children);
@@ -144,6 +156,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       }
     };
     addNodes(fileItem, nodes);
+    itemIdsByFile.set(uriStr, fileItemIds);
     ctrl.items.add(fileItem);
   };
 
@@ -167,6 +180,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       pendingUris.clear();
       nodeFullNames.clear();
       nodeLines.clear();
+      itemIdsByFile.clear();
       const nextFileIds = new Set<string>();
       for (const [uriStr, info] of workspace.index.files) {
         if (disposed) return;
@@ -411,25 +425,42 @@ export function registerTesting(workspace: Workspace): TestingController {
 
       const runDir = await mkdtemp(join(tmpdir(), 'openps-pester-'));
       activeTempDirs.add(runDir);
-      const xmlOut = join(runDir, 'pester.xml');
-      const covOut = withCoverage ? join(runDir, 'coverage.xml') : undefined;
-      const runnerScriptPath = join(runDir, 'run.ps1');
-
-      const cfg = vscode.workspace.getConfiguration('openps', firstTargetUri ?? targetFolder?.uri);
-      const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
-      // Strictly allowlist verbosity to prevent PowerShell command injection
-      const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
-      const customCmd = cfg.get<string>('pester.command', '').trim();
-
-      const script = buildPesterScript([...targetFiles], filterLines, filterFullNames, xmlOut, covOut, verbosity, customCmd);
       // Run via temporary -File script in a private temp dir so large test suites never hit Windows's 32KB -EncodedCommand limit
       try {
+        const xmlOut = join(runDir, 'pester.xml');
+        const covOut = withCoverage ? join(runDir, 'coverage.xml') : undefined;
+        const runnerScriptPath = join(runDir, 'run.ps1');
+
+        const cfg = vscode.workspace.getConfiguration('openps', firstTargetUri ?? targetFolder?.uri);
+        const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
+        // Strictly allowlist verbosity to prevent PowerShell command injection
+        const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
+        const customCmd = cfg.get<string>('pester.command', '').trim();
+
+        const script = buildPesterScript([...targetFiles], filterLines, filterFullNames, xmlOut, covOut, verbosity, customCmd);
         await writeFile(runnerScriptPath, `\uFEFF${script}`, { encoding: 'utf8', mode: 0o600 });
         if (disposed || token.isCancellationRequested || run.token.isCancellationRequested) {
           return;
         }
 
         let stderrSummary = '';
+        let outputChars = 0;
+        let outputTruncated = false;
+        const appendCapped = (raw: string) => {
+          if (!raw || disposed) return;
+          if (outputChars >= MAX_TEST_OUTPUT_CHARS) {
+            if (!outputTruncated) {
+              outputTruncated = true;
+              run.appendOutput('\r\n[Pester output truncated after 2 MB]\r\n');
+            }
+            return;
+          }
+          const formatted = raw.replace(/\r?\n/g, '\r\n');
+          const rem = MAX_TEST_OUTPUT_CHARS - outputChars;
+          const chunk = formatted.length > rem ? formatted.slice(0, rem) : formatted;
+          outputChars += chunk.length;
+          run.appendOutput(chunk);
+        };
         await new Promise<void>((resolveRun) => {
           if (disposed || token.isCancellationRequested || run.token.isCancellationRequested) {
             resolveRun();
@@ -459,25 +490,25 @@ export function registerTesting(workspace: Workspace): TestingController {
             proc.stdout?.removeAllListeners('data');
             proc.stderr?.removeAllListeners('data');
             const remOut = outDec.end();
-            if (remOut) run.appendOutput(remOut.replace(/\r?\n/g, '\r\n'));
+            if (remOut) appendCapped(remOut);
             const remErr = stripClixml(errDec.end());
             if (remErr) {
               if (stderrSummary.length < 512) stderrSummary += remErr.slice(0, 512 - stderrSummary.length);
-              run.appendOutput(remErr.replace(/\r?\n/g, '\r\n'));
+              appendCapped(remErr);
             }
             resolveRun();
           };
           clearGrace = attachExitGrace(proc, () => done());
-          proc.stdout?.on('data', (d: Buffer) => run.appendOutput(outDec.write(d).replace(/\r?\n/g, '\r\n')));
+          proc.stdout?.on('data', (d: Buffer) => appendCapped(outDec.write(d)));
           proc.stderr?.on('data', (d: Buffer) => {
             const txt = stripClixml(errDec.write(d));
             if (stderrSummary.length < 512) stderrSummary += txt.slice(0, 512 - stderrSummary.length);
-            if (txt) run.appendOutput(txt.replace(/\r?\n/g, '\r\n'));
+            if (txt) appendCapped(txt);
           });
           proc.on('close', done);
           proc.on('error', (err) => {
             if (stderrSummary.length < 512) stderrSummary += err.message.slice(0, 512 - stderrSummary.length);
-            run.appendOutput(`${err.message}\r\n`);
+            appendCapped(`${err.message}\r\n`);
             done();
           });
         });
@@ -495,8 +526,23 @@ export function registerTesting(workspace: Workspace): TestingController {
         };
 
         try {
-          const xml = await readFile(xmlOut, 'utf8');
+          const xml = await readBoundedFileText(xmlOut, MAX_PESTER_XML_BYTES);
+          if (!xml) throw new Error('Pester XML missing or exceeds size limit');
           const cases = parsePesterXml(xml);
+          // Pre-index dot-separated suffixes of `leafByFullName` so unmatched cases never scan O(cases * leaves)
+          const leafBySuffix = new Map<string, vscode.TestItem[]>();
+          for (const [k, items] of leafByFullName) {
+            let dot = k.indexOf('.');
+            while (dot >= 0) {
+              const suf = k.slice(dot + 1);
+              if (suf) {
+                const arr = leafBySuffix.get(suf);
+                if (arr) arr.push(...items);
+                else leafBySuffix.set(suf, [...items]);
+              }
+              dot = k.indexOf('.', dot + 1);
+            }
+          }
           // Aggregate multi-case (-ForEach / -TestCases) outcomes per TestItem so a passing iteration never overwrites a failure
           const byItem = new Map<vscode.TestItem, {
             durationMs: number;
@@ -512,10 +558,17 @@ export function registerTesting(workspace: Workspace): TestingController {
             const exact = leafByFullName.get(fnKey);
             if (exact) matched = pickByFile(exact, c.file);
             if (!matched) {
-              for (const [k, items] of leafByFullName) {
-                if (fnKey.endsWith(`.${k}`) || k.endsWith(`.${fnKey}`)) {
-                  matched = pickByFile(items, c.file);
-                  break;
+              // O(dots) suffix probes: either fnKey is a suffix of a leaf key, or a suffix of fnKey equals a leaf key
+              const sufHit = leafBySuffix.get(fnKey);
+              if (sufHit) {
+                matched = pickByFile(sufHit, c.file);
+              } else {
+                let dot = fnKey.indexOf('.');
+                while (dot >= 0 && !matched) {
+                  const suf = fnKey.slice(dot + 1);
+                  const hit = leafByFullName.get(suf);
+                  if (hit) matched = pickByFile(hit, c.file);
+                  dot = fnKey.indexOf('.', dot + 1);
                 }
               }
             }
@@ -576,35 +629,57 @@ export function registerTesting(workspace: Workspace): TestingController {
           }
         }
 
-        if (withCoverage && covOut && !disposed) {
+        if (withCoverage && covOut && !disposed && !token.isCancellationRequested && !run.token.isCancellationRequested) {
           try {
-            const covXml = await readFile(covOut, 'utf8');
-            const byFile = parseJaCoCoXml(covXml);
-            for (const [fileName, lines] of byFile) {
-              let fileUri: vscode.Uri | undefined;
-              if (isAbsolute(fileName) && existsSync(fileName)) {
-                fileUri = vscode.Uri.file(fileName);
-              } else if (targetFolder) {
-                const relFull = resolve(targetFolder.uri.fsPath, fileName);
-                if (existsSync(relFull)) fileUri = vscode.Uri.file(relFull);
+            const covXml = await readBoundedFileText(covOut, MAX_PESTER_XML_BYTES);
+            if (covXml) {
+              const byFile = parseJaCoCoXml(covXml);
+              // Build O(W) lookup tables once from indexed workspace files to avoid per-file findFiles storms
+              const indexedByFull = new Map<string, vscode.Uri>();
+              const indexedByRel = new Map<string, vscode.Uri>();
+              const indexedByBase = new Map<string, vscode.Uri>();
+              for (const [uStr, info] of workspace.index.files) {
+                if (info.isStub) continue;
+                const u = vscode.Uri.parse(uStr);
+                if (u.scheme !== 'file') continue;
+                const normFull = resolve(u.fsPath).toLowerCase();
+                indexedByFull.set(normFull, u);
+                const relKey = vscode.workspace.asRelativePath(u, false).replace(/\\/g, '/').toLowerCase();
+                if (!indexedByRel.has(relKey)) indexedByRel.set(relKey, u);
+                const baseKey = basename(u.fsPath).toLowerCase();
+                if (!indexedByBase.has(baseKey)) indexedByBase.set(baseKey, u);
               }
-              if (!fileUri) {
-                const normGlob = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
-                let found = await vscode.workspace.findFiles(`**/${normGlob}`, '**/node_modules/**', 1);
-                if (found.length === 0 && normGlob.includes('/')) {
-                  found = await vscode.workspace.findFiles(`**/${basename(normGlob)}`, '**/node_modules/**', 1);
+              let fallbackSearches = 0;
+              for (const [fileName, lines] of byFile) {
+                if (disposed || token.isCancellationRequested || run.token.isCancellationRequested) break;
+                let fileUri: vscode.Uri | undefined;
+                if (isAbsolute(fileName)) {
+                  fileUri = indexedByFull.get(resolve(fileName).toLowerCase());
+                } else if (targetFolder) {
+                  fileUri = indexedByFull.get(resolve(targetFolder.uri.fsPath, fileName).toLowerCase());
                 }
-                if (found.length > 0) fileUri = found[0];
+                if (!fileUri) {
+                  const normRel = fileName.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+                  fileUri = indexedByRel.get(normRel) ?? indexedByBase.get(basename(normRel));
+                }
+                if (!fileUri && fallbackSearches < 8) {
+                  fallbackSearches++;
+                  const safeBase = basename(fileName.replace(/\\/g, '/')).replace(/[*?[\]{}]/g, '');
+                  if (safeBase) {
+                    const found = await vscode.workspace.findFiles(`**/${safeBase}`, workspace.findFilesExcludeGlob() ?? '**/node_modules/**', 1);
+                    if (found.length > 0) fileUri = found[0];
+                  }
+                }
+                if (!fileUri) continue;
+                const covered = lines.filter((l: CoverageLine) => l.hits > 0).length;
+                const fc = new vscode.FileCoverage(fileUri, new vscode.TestCoverageCount(covered, lines.length));
+                // `parseJaCoCoXml` already emits 0-based `l.line`; do NOT subtract 1 again.
+                const details = lines.map((l: CoverageLine) =>
+                  new vscode.StatementCoverage(l.hits, new vscode.Position(Math.max(0, l.line), 0)),
+                );
+                detailedCoverage.set(fc, details);
+                run.addCoverage(fc);
               }
-              if (!fileUri) continue;
-              const covered = lines.filter((l: CoverageLine) => l.hits > 0).length;
-              const fc = new vscode.FileCoverage(fileUri, new vscode.TestCoverageCount(covered, lines.length));
-              // `parseJaCoCoXml` already emits 0-based `l.line`; do NOT subtract 1 again.
-              const details = lines.map((l: CoverageLine) =>
-                new vscode.StatementCoverage(l.hits, new vscode.Position(Math.max(0, l.line), 0)),
-              );
-              detailedCoverage.set(fc, details);
-              run.addCoverage(fc);
             }
           } catch {
             // Ignore missing coverage file
@@ -612,7 +687,7 @@ export function registerTesting(workspace: Workspace): TestingController {
         }
       } finally {
         activeTempDirs.delete(runDir);
-        await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+        await removeTempDirAsync(runDir);
       }
     } finally {
       run.end();
@@ -681,7 +756,7 @@ export function registerTesting(workspace: Workspace): TestingController {
     activeTempDirs.add(debugDir);
     const cleanupRunner = () => {
       activeTempDirs.delete(debugDir);
-      void rm(debugDir, { recursive: true, force: true }).catch(() => undefined);
+      void removeTempDirAsync(debugDir);
     };
     if (disposed) {
       cleanupRunner();
@@ -818,6 +893,7 @@ export function registerTesting(workspace: Workspace): TestingController {
         pendingUris.clear();
         nodeFullNames.clear();
         nodeLines.clear();
+        itemIdsByFile.clear();
         for (const p of activeProcs) killProcessTree(p);
         activeProcs.clear();
         for (const sub of debugSubs) sub.dispose();

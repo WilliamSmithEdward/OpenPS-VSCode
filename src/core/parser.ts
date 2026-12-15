@@ -294,6 +294,7 @@ class Parser {
   tooDeep = false;
   private matchingParen: Int32Array | undefined;
   private matchingBracket: Int32Array | undefined;
+  private lineBreakPrefix: Int32Array | undefined;
 
   constructor(src: string, tokens: Token[], comments: Comment[], lexErrors: ParseError[], initialDepth = 0) {
     this.src = src;
@@ -424,16 +425,21 @@ class Parser {
           paramBlock = this.parseParamBlock([]);
           this.skipSeparators();
         } else if (this.atOp('[') && this.looksLikeLeadingAttrBefore('param')) {
-          const saved = this.pos;
-          const savedErrs = this.errors.length;
           const attrs = this.tryParseLeadingAttributes();
           if (this.atKw('param') && !this.isFollowedByAssignEq()) {
             for (const a of attrs) attributes.push(a);
             paramBlock = this.parseParamBlock(attrs);
             this.skipSeparators();
-          } else {
-            this.pos = saved;
-            this.errors.length = savedErrs;
+          } else if (attrs.length > 0) {
+            // Never rewind after parsing leading attributes (prevents O(2^D) backtracking on nested syntax errors)
+            const aStart = attrs[0].start;
+            const aEnd = attrs[attrs.length - 1].end;
+            statements.push({
+              kind: 'ExprStmt',
+              start: aStart,
+              end: aEnd,
+              expr: { kind: 'LiteralExpr', start: aStart, end: aEnd, litKind: 'null', raw: '', value: null },
+            });
           }
         }
       }
@@ -520,6 +526,19 @@ class Parser {
     return table;
   }
 
+  private getLineBreakPrefix(): Int32Array {
+    if (this.lineBreakPrefix) return this.lineBreakPrefix;
+    const n = this.tokens.length;
+    const prefix = new Int32Array(n);
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+      if (this.tokens[i].lineBreakBefore) count++;
+      prefix[i] = count;
+    }
+    this.lineBreakPrefix = prefix;
+    return prefix;
+  }
+
   /**
    * Zero-parse token lookahead checking whether consecutive `[Attr(...)]` tokens immediately precede
    * `param` or `class`/`enum`, preventing exponential O(3^D) speculative parsing of nested scriptblocks.
@@ -572,7 +591,12 @@ class Parser {
     const next = this.tokens[idx];
     if (next.kind !== 'keyword') return false;
     const kw = next.text.toLowerCase();
-    return target === 'param' ? kw === 'param' : (kw === 'class' || kw === 'enum');
+    if (target === 'param') {
+      if (kw !== 'param') return false;
+      const after = this.tokens[idx + 1];
+      return !(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '=');
+    }
+    return kw === 'class' || kw === 'enum';
   }
 
   private tryParseLeadingAttributes(): AttributeNode[] {
@@ -1017,13 +1041,19 @@ class Parser {
       if (this.atKw('enum')) return this.parseEnumDecl([]);
       // Leading attribute on class or enum, e.g. `[Flags()] enum Foo {}` or `[DscResource()] class Bar {}`
       if (this.atOp('[') && this.looksLikeLeadingAttrBefore('typeDecl')) {
-        const saved = this.pos;
-        const savedErrs = this.errors.length;
         const attrs = this.tryParseLeadingAttributes();
         if (attrs.length > 0 && this.atKw('class')) return this.parseClassDecl(attrs);
         if (attrs.length > 0 && this.atKw('enum')) return this.parseEnumDecl(attrs);
-        this.pos = saved;
-        this.errors.length = savedErrs;
+        if (attrs.length > 0) {
+          const aStart = attrs[0].start;
+          const aEnd = attrs[attrs.length - 1].end;
+          return {
+            kind: 'ExprStmt',
+            start: aStart,
+            end: aEnd,
+            expr: { kind: 'LiteralExpr', start: aStart, end: aEnd, litKind: 'null', raw: '', value: null },
+          };
+        }
       }
 
       const cf = this.tryParseControlFlowStmt();
@@ -1378,9 +1408,8 @@ class Parser {
     if (this.matchingBracket) {
       const close = this.matchingBracket[this.pos];
       if (close < 0) return false;
-      for (let i = this.pos + 1; i <= close; i++) {
-        if (this.tokens[i].lineBreakBefore) return false;
-      }
+      const lb = this.getLineBreakPrefix();
+      if (lb[close] !== lb[this.pos]) return false;
       const after = this.tokens[close + 1];
       return Boolean(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '::');
     }
@@ -1390,9 +1419,8 @@ class Parser {
       if (off > 64) {
         const close = this.getMatchingBracketTable()[this.pos];
         if (close < 0) return false;
-        for (let i = this.pos + 1; i <= close; i++) {
-          if (this.tokens[i].lineBreakBefore) return false;
-        }
+        const lb = this.getLineBreakPrefix();
+        if (lb[close] !== lb[this.pos]) return false;
         const after = this.tokens[close + 1];
         return Boolean(after && !after.lineBreakBefore && after.kind === 'op' && after.text === '::');
       }
@@ -2404,6 +2432,35 @@ class Parser {
    */
   private tryParseGenericMethodTypeArgs(afterEnd: number): TypeNode[] | undefined {
     if (this.cur().lineBreakBefore || !this.atOp('[') || this.cur().start !== afterEnd) return undefined;
+    // O(1) pre-check: matching `]` must be immediately followed by `(` on the same line (avoids O(D*N) speculative re-parses on nested indexing)
+    let closeIdx = -1;
+    if (this.matchingBracket) {
+      closeIdx = this.matchingBracket[this.pos];
+    } else {
+      let depth = 0;
+      for (let off = 0; ; off++) {
+        if (off > 64) {
+          closeIdx = this.getMatchingBracketTable()[this.pos];
+          break;
+        }
+        const tk = this.peek(off);
+        if (tk.kind === 'eof') break;
+        if (tk.kind === 'op' && tk.text === '[') depth++;
+        else if (tk.kind === 'op' && tk.text === ']') {
+          depth--;
+          if (depth === 0) {
+            closeIdx = this.pos + off;
+            break;
+          }
+        }
+      }
+    }
+    if (closeIdx <= this.pos) return undefined;
+    const afterClose = this.tokens[closeIdx + 1];
+    if (!afterClose || afterClose.lineBreakBefore || afterClose.kind !== 'op' || afterClose.text !== '(' || afterClose.start !== this.tokens[closeIdx].end) {
+      return undefined;
+    }
+
     const saved = this.pos;
     const savedErrs = this.errors.length;
     this.next(); // '['

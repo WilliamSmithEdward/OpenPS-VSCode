@@ -202,6 +202,7 @@ export function suggestApprovedVerb(verb: string): string | undefined {
   let best: string | undefined;
   let bestDist = 3;
   for (const v of APPROVED_VERBS) {
+    if (Math.abs(lower.length - v.length) >= bestDist) continue;
     const d = editDistance(lower, v);
     if (d < bestDist) {
       bestDist = d;
@@ -268,6 +269,23 @@ export function checkDoc(
   const lineStarts = buildLineStarts(doc.text);
   const suppressedLines = buildSuppressionTable(doc, lineStarts);
   const attrSuppressions = collectAttributeSuppressions(doc);
+  const attrBuckets = new Map<ProblemCode, { intervals: ScopedSuppression[]; prefixMaxEnd: number[] }>();
+  for (const s of attrSuppressions) {
+    let b = attrBuckets.get(s.code);
+    if (!b) {
+      b = { intervals: [], prefixMaxEnd: [] };
+      attrBuckets.set(s.code, b);
+    }
+    b.intervals.push(s);
+  }
+  for (const b of attrBuckets.values()) {
+    b.intervals.sort((x, y) => x.start - y.start || x.end - y.end);
+    let maxEnd = -1;
+    for (const iv of b.intervals) {
+      if (iv.end > maxEnd) maxEnd = iv.end;
+      b.prefixMaxEnd.push(maxEnd);
+    }
+  }
   const out: Problem[] = [];
 
   const resolveSeverity = (code: ProblemCode): Exclude<ProblemSeverity, 'off'> | undefined => {
@@ -277,8 +295,24 @@ export function checkDoc(
   };
 
   const isSuppressedByAttr = (code: ProblemCode, start: number): boolean => {
-    for (const s of attrSuppressions) {
-      if (s.code === code && start >= s.start && start <= s.end) return true;
+    const b = attrBuckets.get(code);
+    if (!b) return false;
+    const { intervals, prefixMaxEnd } = b;
+    let lo = 0;
+    let hi = intervals.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (intervals[mid].start <= start) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx < 0 || prefixMaxEnd[idx] < start) return false;
+    for (let i = idx; i >= 0 && prefixMaxEnd[i] >= start; i--) {
+      if (intervals[i].end >= start) return true;
     }
     return false;
   };

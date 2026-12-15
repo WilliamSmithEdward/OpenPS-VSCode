@@ -12,10 +12,11 @@ import type { Expr } from './core/ast';
 import { compileGlobs, matchesAny } from './core/glob';
 import { findRootHashtable, MANIFEST_KEYS, parseManifestDoc } from './core/manifest';
 import { escapePsSingle } from './core/runtime';
-import { activeFolder, psFileOf } from './launchpad';
+import { activeFolder, isUncPath, psFileOf, readStringArraySetting } from './launchpad';
 import { isUnderDir, type Workspace } from './workspace';
 
 async function fileExists(p: string): Promise<boolean> {
+  if (isUncPath(p)) return false;
   try {
     return (await stat(p)).isFile();
   } catch {
@@ -47,10 +48,11 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
   let disposed = false;
 
   const getExcludes = (cfg: vscode.WorkspaceConfiguration): RegExp[] => {
-    const pats = cfg.get<string[]>('diagnostics.exclude', []);
+    const pats = readStringArraySetting(cfg, 'diagnostics.exclude', []);
     const key = pats.join('\0');
     let compiled = excludeCache.get(key);
     if (!compiled) {
+      if (excludeCache.size >= 64) excludeCache.clear();
       compiled = compileGlobs(pats);
       excludeCache.set(key, compiled);
     }
@@ -153,7 +155,8 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
   // 2. CodeLens
   const codeLens = vscode.languages.registerCodeLensProvider(PSD1_SELECTOR, {
     onDidChangeCodeLenses: codeLensEmitter.event,
-    async provideCodeLenses(document) {
+    async provideCodeLenses(document, token) {
+      if (token.isCancellationRequested) return [];
       const open = workspace.doc(document);
       const manifest = parseManifestDoc(open.doc, basename(document.uri.fsPath));
       if (!manifest) return [];
@@ -162,6 +165,7 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       if (manifest.rootModule) {
         const targetPath = resolve(dirname(document.uri.fsPath), manifest.rootModule);
         if (await fileExists(targetPath)) {
+          if (token.isCancellationRequested) return [];
           lenses.push(new vscode.CodeLens(top, {
             title: vscode.l10n.t('Open {0}', manifest.rootModule),
             command: 'vscode.open',
@@ -237,19 +241,27 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
 
   // 4. AST-driven DocumentLinks (handles multi-line arrays, FormatsToProcess, TypesToProcess)
   const links = vscode.languages.registerDocumentLinkProvider(PSD1_SELECTOR, {
-    async provideDocumentLinks(document) {
+    async provideDocumentLinks(document, token) {
       const open = workspace.doc(document);
       const ht = findRootHashtable(open.doc);
       if (!ht) return [];
       const dir = dirname(document.uri.fsPath);
       const out: vscode.DocumentLink[] = [];
+      const existsCache = new Map<string, boolean>();
       for (const entry of ht.entries) {
+        if (token.isCancellationRequested) return out;
         if (!LINK_KEYS.has(entry.key.toLowerCase())) continue;
         const lits: Array<{ value: string; start: number; end: number }> = [];
         collectStringLiterals(entry.value, lits);
         for (const lit of lits) {
+          if (token.isCancellationRequested) return out;
           const target = resolve(dir, lit.value);
-          if (await fileExists(target)) {
+          let exists = existsCache.get(target);
+          if (exists === undefined) {
+            exists = await fileExists(target);
+            existsCache.set(target, exists);
+          }
+          if (exists) {
             out.push(new vscode.DocumentLink(workspace.rangeOf(open, lit), vscode.Uri.file(target)));
           }
         }
