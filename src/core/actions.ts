@@ -212,13 +212,20 @@ function findSafeEnclosingStatement(path: readonly AstNode[]): AstNode | undefin
   for (let i = path.length - 1; i >= 1; i--) {
     const node = path[i];
     const parent = path[i - 1];
-    // Unsafe containers where prepending a statement would break syntax
+    // Unsafe containers or scope boundaries where walking further out would hoist across a block/declaration
     if (
       node.kind === 'ParamBlock'
       || node.kind === 'ClassProperty'
       || node.kind === 'Attribute'
       || node.kind === 'EnumDecl'
       || node.kind === 'UsingStmt'
+      || node.kind === 'ScriptBlock'
+      || node.kind === 'NamedBlock'
+      || node.kind === 'FunctionDecl'
+      || node.kind === 'ClassMethod'
+      || node.kind === 'ClassDecl'
+      || node.kind === 'ScriptBlockExpr'
+      || node.kind === 'SubExpr'
     ) {
       return undefined;
     }
@@ -577,7 +584,7 @@ function buildConvertToAdvancedFunctionAction(doc: ScriptDoc, fn: FunctionDecl):
   for (let i = lo; i < doc.tokens.length; i++) {
     const tok = doc.tokens[i];
     if (tok.start >= fn.body.start) break;
-    if (tok.kind === 'op' && tok.text === '(') parenDepth++;
+    if (tok.kind === 'op' && (tok.text === '(' || tok.text === '@(' || tok.text === '$(')) parenDepth++;
     else if (tok.kind === 'op' && tok.text === ')') {
       parenDepth--;
       if (parenDepth === 0) {
@@ -1130,12 +1137,17 @@ export function codeActions(
 
   // Extract selected expression to local variable or multi-line statements to function (guarded to valid statement contexts)
   if (range.end > range.start) {
-    const selected = text.slice(range.start, range.end).trim();
-    const safeStmt = findSafeEnclosingStatement(path);
-    const anyLit = [...path].reverse().find((n): n is LiteralExpr => n.kind === 'LiteralExpr');
-    const insideLiteral = anyLit && range.start > anyLit.start && range.end < anyLit.end;
-    const insideComment = doc.comments.some((c) => range.start >= c.start && range.end <= c.end);
-    const insideHashKey = path.some((n) => n.kind === 'HashEntry' && range.start >= n.keySpan.start && range.end <= n.keySpan.end);
+    let selStart = range.start;
+    let selEnd = range.end;
+    while (selStart < selEnd && /\s/.test(text[selStart])) selStart++;
+    while (selEnd > selStart && /\s/.test(text[selEnd - 1])) selEnd--;
+    const selected = text.slice(selStart, selEnd);
+    const selPath = selStart !== range.start ? pathAt(doc.root, selStart) : path;
+    const safeStmt = findSafeEnclosingStatement(selPath);
+    const anyLit = [...selPath].reverse().find((n): n is LiteralExpr => n.kind === 'LiteralExpr');
+    const insideLiteral = anyLit && selStart > anyLit.start && selEnd < anyLit.end;
+    const insideComment = doc.comments.some((c) => selStart >= c.start && selEnd <= c.end);
+    const insideHashKey = selPath.some((n) => n.kind === 'HashEntry' && selStart >= n.keySpan.start && selEnd <= n.keySpan.end);
     if (safeStmt && !insideLiteral && !insideComment && !insideHashKey && selected.length > 0) {
       const anchorStart = safeStmt.start;
       const ls = lineStartOf(text, anchorStart);
@@ -1144,29 +1156,34 @@ export function codeActions(
         const hasCodeBeforeOnLine = text.slice(ls, anchorStart).trim().length > 0;
         const hasHereString = /@['"]/.test(selected);
 
-        if (!selected.includes('\n') && !selected.includes(';') && range.end <= safeStmt.end) {
+        if (!selected.includes('\n') && !selected.includes(';') && selStart >= safeStmt.start && selEnd <= safeStmt.end) {
+          const insertAt = hasCodeBeforeOnLine ? anchorStart : ls;
+          const insertText = hasCodeBeforeOnLine
+            ? `$extracted = ${selected}; `
+            : `${ind}$extracted = ${selected}${eol}`;
           actions.push({
             title: 'Extract to local variable ($extracted)',
             kind: 'refactor',
-            edits: [
-              hasCodeBeforeOnLine
-                ? { start: anchorStart, end: anchorStart, newText: `$extracted = ${selected}; ` }
-                : { start: ls, end: ls, newText: `${ind}$extracted = ${selected}${eol}` },
-              { start: range.start, end: range.end, newText: '$extracted' },
-            ],
+            edits: insertAt === selStart
+              ? [{ start: selStart, end: selEnd, newText: `${insertText}$extracted` }]
+              : [
+                { start: insertAt, end: insertAt, newText: insertText },
+                { start: selStart, end: selEnd, newText: '$extracted' },
+              ],
           });
         } else if (selected.includes('\n') && !hasHereString && !hasCodeBeforeOnLine) {
           // Verify multi-line selection aligns with whole statements inside the same enclosing block
-          const parentBlock = path[path.indexOf(safeStmt) - 1];
+          const parentBlock = selPath[selPath.indexOf(safeStmt) - 1];
           const sameBlock = parentBlock
             && (parentBlock.kind === 'ScriptBlock' || parentBlock.kind === 'NamedBlock')
-            && range.start <= safeStmt.start
-            && range.end <= parentBlock.end;
+            && range.start >= ls
+            && selStart <= safeStmt.start
+            && selEnd <= parentBlock.end;
           if (sameBlock) {
-            const endPath = pathAt(doc.root, Math.max(range.start, range.end - 1));
+            const endPath = pathAt(doc.root, Math.max(selStart, selEnd - 1));
             const endStmt = findSafeEnclosingStatement(endPath);
             const endParent = endStmt ? endPath[endPath.indexOf(endStmt) - 1] : undefined;
-            if (endStmt && endParent === parentBlock && range.end >= endStmt.end) {
+            if (endStmt && endParent === parentBlock && selEnd >= endStmt.end) {
               const dedented = dedentCommon(text.slice(range.start, range.end));
               const bodyLines = dedented.map((l) => (l ? `${ind}    ${l}` : '')).join(eol);
               const fnText = `${ind}function Invoke-Extracted {${eol}${bodyLines}${eol}${ind}}${eol}${eol}`;
@@ -1174,10 +1191,12 @@ export function codeActions(
               actions.push({
                 title: 'Extract selection to function (Invoke-Extracted)',
                 kind: 'refactor',
-                edits: [
-                  { start: ls, end: ls, newText: fnText },
-                  { start: range.start, end: range.end, newText: `${replaceLead}Invoke-Extracted` },
-                ],
+                edits: ls === range.start
+                  ? [{ start: ls, end: range.end, newText: `${fnText}${replaceLead}Invoke-Extracted` }]
+                  : [
+                    { start: ls, end: ls, newText: fnText },
+                    { start: range.start, end: range.end, newText: `${replaceLead}Invoke-Extracted` },
+                  ],
               });
             }
           }

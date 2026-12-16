@@ -571,10 +571,13 @@ export function lex(src: string): LexResult {
         const cur = tokens[k];
         const prev = tokens[k - 1];
         if (
-          (cur.kind === 'ident' || cur.kind === 'keyword')
+          !cur.lineBreakBefore
+          && !prev.lineBreakBefore
+          && (cur.kind === 'ident' || cur.kind === 'keyword')
           && prev.kind === 'op'
           && (prev.text === '.' || prev.text === '?.' || prev.text === '::')
           && prev.end === cur.start
+          && (k < 2 || tokens[k - 2].end === prev.start)
         ) {
           sawMemberOp = true;
           k -= 2;

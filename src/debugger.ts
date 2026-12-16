@@ -54,7 +54,7 @@ async function findFirstExecutableLine(scriptPath: string): Promise<number> {
     const doc = parse(text, scriptPath);
     const allStmts = doc.root.statements.length > 0
       ? doc.root.statements
-      : (doc.root.namedBlocks[0]?.statements ?? []);
+      : doc.root.namedBlocks.flatMap((b) => b.statements);
     const firstStmt = allStmts.find((s) => !NON_EXEC_DECL_KINDS.has(s.kind)) ?? allStmts[0];
     if (!firstStmt) return 1;
     let line = 1;
@@ -236,6 +236,10 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
       case 'launch':
         if (this.terminated || this.disposed) {
           this.respond(req, undefined, 'Debug session already ended.');
+          return;
+        }
+        if (this.launchStarted || this.pendingLaunchReq) {
+          this.respond(req, undefined, 'Debug session already launched.');
           return;
         }
         this.pendingLaunchReq = req;
@@ -552,12 +556,25 @@ class PowerShellDebugSession implements vscode.DebugAdapter {
         }
       }, HANDSHAKE_TIMEOUT_MS);
 
-      const extraEnv = args.env && typeof args.env === 'object' ? (args.env as Record<string, string>) : {};
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      if (args.env && typeof args.env === 'object' && !Array.isArray(args.env)) {
+        const isWin = process.platform === 'win32';
+        for (const [k, v] of Object.entries(args.env as Record<string, unknown>)) {
+          if (isWin) {
+            const kLower = k.toLowerCase();
+            for (const existing of Object.keys(env)) {
+              if (existing.toLowerCase() === kLower && existing !== k) delete env[existing];
+            }
+          }
+          if (v === null || v === undefined) delete env[k];
+          else env[k] = String(v);
+        }
+      }
       const outDecoder = new StringDecoder('utf8');
       const errDecoder = new StringDecoder('utf8');
       const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-File', bootstrapPath], {
         cwd,
-        env: { ...process.env, ...extraEnv },
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -818,10 +835,11 @@ export function registerDebugger(workspace: Workspace): vscode.Disposable[] {
         const uri = psFileOf();
         if (uri) config.script = uri.fsPath;
       }
-      // Auto-save dirty PowerShell editors before launching so breakpoints match disk lines
-      const activeDoc = vscode.window.activeTextEditor?.document;
-      if (activeDoc && activeDoc.languageId === 'powershell' && activeDoc.isDirty) {
-        await activeDoc.save();
+      // Auto-save dirty file-backed PowerShell editors before launching so breakpoints match disk lines
+      for (const td of vscode.workspace.textDocuments) {
+        if (td.languageId === 'powershell' && td.uri.scheme === 'file' && td.isDirty) {
+          await td.save();
+        }
       }
       return config;
     },

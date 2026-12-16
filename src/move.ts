@@ -33,7 +33,7 @@ interface PendingFileEdits {
 
 export function registerMove(workspace: Workspace): vscode.Disposable[] {
   let disposed = false;
-  let renameChain: Promise<void> = Promise.resolve();
+  let applyChain: Promise<void> = Promise.resolve();
 
   const handleRename = async (event: vscode.FileRenameEvent) => {
     try {
@@ -205,40 +205,43 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         if (disposed || answer !== vscode.l10n.t('Update')) return;
       }
 
-      // Re-verify live open document versions and closed-file mtime/size before applying edits in bounded chunks
-      for (let i = 0; i < entries.length; i += 32) {
-        if (disposed) break;
-        const batch = new vscode.WorkspaceEdit();
-        let batchFiles = 0;
-        for (const entry of entries.slice(i, i + 32)) {
-          const uriStr = entry.uri.toString();
-          const live = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
-          if (entry.openVersion !== undefined) {
-            if (!live || live.version !== entry.openVersion) continue;
-          } else {
-            if (live) continue;
-            if (!entry.diskStat || entry.uri.scheme !== 'file' || isUncPath(entry.uri.fsPath)) continue;
-            try {
-              const curSt = await stat(entry.uri.fsPath);
-              if (!curSt.isFile() || curSt.mtimeMs !== entry.diskStat.mtimeMs || curSt.size !== entry.diskStat.size) {
+      // Serialize only the apply phase so an unanswered notification prompt never blocks subsequent renames
+      await (applyChain = applyChain.then(async () => {
+        // Re-verify live open document versions and closed-file mtime/size before applying edits in bounded chunks
+        for (let i = 0; i < entries.length; i += 32) {
+          if (disposed) break;
+          const batch = new vscode.WorkspaceEdit();
+          let batchFiles = 0;
+          for (const entry of entries.slice(i, i + 32)) {
+            const uriStr = entry.uri.toString();
+            const live = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+            if (entry.openVersion !== undefined) {
+              if (!live || live.version !== entry.openVersion) continue;
+            } else {
+              if (live) continue;
+              if (!entry.diskStat || entry.uri.scheme !== 'file' || isUncPath(entry.uri.fsPath)) continue;
+              try {
+                const curSt = await stat(entry.uri.fsPath);
+                if (!curSt.isFile() || curSt.mtimeMs !== entry.diskStat.mtimeMs || curSt.size !== entry.diskStat.size) {
+                  continue;
+                }
+              } catch {
                 continue;
               }
-            } catch {
-              continue;
             }
+            batch.set(entry.uri, entry.edits);
+            batchFiles++;
           }
-          batch.set(entry.uri, entry.edits);
-          batchFiles++;
+          if (batchFiles > 0) await vscode.workspace.applyEdit(batch);
         }
-        if (batchFiles > 0) await vscode.workspace.applyEdit(batch);
-      }
+      }).catch(() => undefined));
     } catch {
       // Ignore transient rename or shutdown failures
     }
   };
 
   const onRename = vscode.workspace.onDidRenameFiles((event) => {
-    renameChain = renameChain.then(() => handleRename(event)).catch(() => undefined);
+    void handleRename(event);
   });
 
   return [

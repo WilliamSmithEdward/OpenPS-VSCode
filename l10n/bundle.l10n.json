@@ -27,6 +27,7 @@
   "Could not create {0}: {1}": "Could not create {0}: {1}",
   "Could not locate a root hashtable in {0}. Existing manifest was not modified.": "Could not locate a root hashtable in {0}. Existing manifest was not modified.",
   "Could not parse profile file.": "Could not parse profile file.",
+  "Could not read profile file.": "Could not read profile file.",
   "Could not read profile file: {0}": "Could not read profile file: {0}",
   "Could not reset openps.{0}: {1}": "Could not reset openps.{0}: {1}",
   "Could not update openps.{0}: {1}": "Could not update openps.{0}: {1}",

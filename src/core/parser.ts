@@ -104,15 +104,37 @@ const BINARY_PREC: Record<string, number> = {
   '-f': 11,
 };
 
+function firstHereNewlineEnd(raw: string): number {
+  const firstLf = raw.indexOf('\n');
+  const firstCr = raw.indexOf('\r');
+  if (firstCr >= 0 && (firstLf < 0 || firstCr < firstLf)) {
+    return firstCr + 1 === firstLf ? firstLf + 1 : firstCr + 1;
+  }
+  return firstLf >= 0 ? firstLf + 1 : -1;
+}
+
+function skipPsBacktickInString(raw: string, pos: number, limit: number): number {
+  if (pos + 1 >= limit) return pos + 1;
+  if (raw.charCodeAt(pos + 1) === 117 && pos + 2 < limit && raw.charCodeAt(pos + 2) === 123) {
+    let q = pos + 3;
+    const maxEnd = Math.min(limit, pos + 9);
+    while (q < maxEnd) {
+      const c = raw.charCodeAt(q);
+      if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) q++;
+      else break;
+    }
+    if (q > pos + 3 && q < limit && raw.charCodeAt(q) === 125) return q + 1;
+  }
+  return pos + 2;
+}
+
 export function unquotePsString(raw: string, expandable?: boolean, here?: boolean): string {
   if (here) {
-    const firstLf = raw.indexOf('\n');
-    const firstCr = raw.indexOf('\r');
-    const firstNl = firstLf >= 0 ? firstLf : firstCr;
+    const bodyStart = firstHereNewlineEnd(raw);
     const hasCloser = raw.length >= 2 && raw.endsWith('@') && (isPsSingleQuote(raw.charCodeAt(raw.length - 2)) || isPsDoubleQuote(raw.charCodeAt(raw.length - 2)));
     const endIdx = hasCloser ? raw.length - 2 : raw.length;
-    if (firstNl < 0 || firstNl + 1 > endIdx) return '';
-    let inner = raw.slice(firstNl + 1, endIdx);
+    if (bodyStart < 0 || bodyStart > endIdx) return '';
+    let inner = raw.slice(bodyStart, endIdx);
     if (inner.endsWith('\r\n')) inner = inner.slice(0, -2);
     else if (inner.endsWith('\n') || inner.endsWith('\r')) inner = inner.slice(0, -1);
     return inner;
@@ -297,6 +319,7 @@ class Parser {
   private lineBreakPrefix: Int32Array | undefined;
   private attrChainEnd: Map<number, number> | undefined;
   private nonTypeTokenPrefix: Int32Array | undefined;
+  private lastFailedGenericToken = -1;
 
   constructor(src: string, tokens: Token[], comments: Comment[], lexErrors: ParseError[], initialDepth = 0) {
     this.src = src;
@@ -517,7 +540,7 @@ class Parser {
     for (let i = 0; i < n; i++) {
       const tk = this.tokens[i];
       if (tk.kind === 'op') {
-        if (tk.text === '[') {
+        if (tk.text === '[' || tk.text === '?[') {
           stack.push(i);
         } else if (tk.text === ']' && stack.length > 0) {
           table[stack.pop()!] = i;
@@ -640,9 +663,19 @@ class Parser {
           valid = true;
         } else if (t.text === '+' && next && (next.kind === 'ident' || next.kind === 'keyword')) {
           valid = true;
+        } else if (t.text === '=' && prev && (prev.kind === 'ident' || prev.kind === 'keyword') && i >= 2 && this.tokens[i - 2].kind === 'op' && this.tokens[i - 2].text === ',') {
+          valid = true;
+        } else if (t.text === '-' && prev && (prev.kind === 'ident' || prev.kind === 'keyword') && next && (next.kind === 'ident' || next.kind === 'keyword')) {
+          valid = true;
         }
-      } else if (t.kind === 'number' && prev && prev.kind === 'ident' && prev.text.startsWith('`') && t.start === prev.end) {
-        valid = true;
+      } else if (t.kind === 'number' && prev) {
+        if (
+          (prev.kind === 'ident' && prev.text.startsWith('`') && t.start === prev.end)
+          || (prev.kind === 'op' && prev.text === '=')
+          || (prev.kind === 'op' && prev.text === '.' && t.start === prev.end)
+        ) {
+          valid = true;
+        }
       }
       if (!valid) acc++;
       pref[i + 1] = acc;
@@ -1478,7 +1511,7 @@ class Parser {
       }
       const t = this.peek(off);
       if (t.kind === 'eof' || (off > 0 && t.lineBreakBefore)) return false;
-      if (t.kind === 'op' && t.text === '[') depth++;
+      if (t.kind === 'op' && (t.text === '[' || t.text === '?[')) depth++;
       else if (t.kind === 'op' && t.text === ']') {
         depth--;
         if (depth === 0) {
@@ -2497,7 +2530,7 @@ class Parser {
         }
         const tk = this.peek(off);
         if (tk.kind === 'eof') break;
-        if (tk.kind === 'op' && tk.text === '[') depth++;
+        if (tk.kind === 'op' && (tk.text === '[' || tk.text === '?[')) depth++;
         else if (tk.kind === 'op' && tk.text === ']') {
           depth--;
           if (depth === 0) {
@@ -2517,6 +2550,9 @@ class Parser {
       const pref = this.getNonTypeTokenPrefix();
       if (pref[closeIdx] - pref[this.pos + 1] > 0) return undefined;
     }
+    if (this.lastFailedGenericToken > this.pos && this.lastFailedGenericToken < closeIdx) {
+      return undefined;
+    }
 
     const saved = this.pos;
     const savedErrs = this.errors.length;
@@ -2526,6 +2562,7 @@ class Parser {
       const before = this.pos;
       const arg = this.parseBareTypeNode();
       if (!arg) {
+        if (this.pos > saved + 1 && this.pos < closeIdx) this.lastFailedGenericToken = this.pos;
         this.pos = saved;
         this.errors.length = savedErrs;
         return undefined;
@@ -2535,6 +2572,7 @@ class Parser {
       if (this.pos === before) break;
     }
     if (args.length === 0 || !this.eatOp(']')) {
+      if (this.pos > saved + 1 && this.pos < closeIdx) this.lastFailedGenericToken = this.pos;
       this.pos = saved;
       this.errors.length = savedErrs;
       return undefined;
@@ -2939,9 +2977,8 @@ class Parser {
     const parts: Expr[] = [];
     const raw = tok.text;
     const baseOffset = tok.start;
-    const firstLf = raw.indexOf('\n');
-    const firstCr = raw.indexOf('\r');
-    const hereStart = firstLf >= 0 ? firstLf + 1 : firstCr >= 0 ? firstCr + 1 : 0;
+    const hereBody = firstHereNewlineEnd(raw);
+    const hereStart = hereBody >= 0 ? hereBody : 0;
     let i = tok.here ? hereStart : 1;
     const isHereClosed = tok.here && raw.length >= 2 && raw.endsWith('@') && isPsDoubleQuote(raw.charCodeAt(raw.length - 2));
     const isStrClosed = !tok.here && raw.length >= 2 && isPsDoubleQuote(raw.charCodeAt(raw.length - 1));
@@ -2987,7 +3024,7 @@ class Parser {
               p += 2;
               while (p < limit) {
                 const vc = raw.charCodeAt(p);
-                if (vc === 96 && p + 1 < limit) { p += 2; continue; }
+                if (vc === 96 && p + 1 < limit) { p = skipPsBacktickInString(raw, p, limit); continue; }
                 p++;
                 if (vc === 125) break;
               }
@@ -3006,7 +3043,7 @@ class Parser {
             p += 2;
             while (p < limit) {
               const vc = raw.charCodeAt(p);
-              if (vc === 96 && p + 1 < limit) { p += 2; continue; }
+              if (vc === 96 && p + 1 < limit) { p = skipPsBacktickInString(raw, p, limit); continue; }
               p++;
               if (vc === 125) break;
             }
@@ -3080,7 +3117,7 @@ class Parser {
         const vStart = i;
         let p = i + 2;
         while (p < limit && raw.charCodeAt(p) !== 125) {
-          if (raw.charCodeAt(p) === 96) p += 2;
+          if (raw.charCodeAt(p) === 96) p = skipPsBacktickInString(raw, p, limit);
           else p++;
         }
         p = Math.min(limit, p < limit ? p + 1 : p);

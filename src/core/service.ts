@@ -119,6 +119,7 @@ export interface CompletionCandidate {
 
 export interface SignatureParam {
   label: string;
+  labelOffsets?: [number, number];
   documentation?: string;
 }
 
@@ -2448,13 +2449,26 @@ export class Service {
       }
     }
 
-    return {
-      label: formatSymSignature(resolved.sym),
-      documentation: resolved.sym.help?.synopsis,
-      parameters: params.map((p) => ({
-        label: `-${p.name}${p.type ? ` [${p.type}]` : ''}`,
+    const sigParts: string[] = [resolved.sym.name];
+    let cursor = resolved.sym.name.length;
+    const sigParams: SignatureParam[] = [];
+    for (const p of params) {
+      const pLabel = `-${p.name}${p.type ? ` [${p.type}]` : ''}`;
+      cursor += 1; // space separator
+      const startOff = cursor;
+      const endOff = startOff + pLabel.length;
+      cursor = endOff;
+      sigParts.push(pLabel);
+      sigParams.push({
+        label: pLabel,
+        labelOffsets: [startOff, endOff],
         documentation: resolved.sym.help?.params.get(p.name.toLowerCase()),
-      })),
+      });
+    }
+    return {
+      label: sigParts.join(' '),
+      documentation: resolved.sym.help?.synopsis,
+      parameters: sigParams,
       activeParameter: Math.min(Math.max(0, activeParameter), params.length - 1),
     };
   }

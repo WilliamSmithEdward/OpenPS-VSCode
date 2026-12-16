@@ -9,11 +9,10 @@ import { stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import type { Expr } from './core/ast';
-import { compileGlobs, matchesAny } from './core/glob';
 import { findRootHashtable, MANIFEST_KEYS, parseManifestDoc } from './core/manifest';
 import { escapePsSingle } from './core/runtime';
 import { activeFolder, isUncPath, psFileOf, readStringArraySetting } from './launchpad';
-import { isUnderDir, type Workspace } from './workspace';
+import { compileExcludePair, isUnderDir, matchesExcludePath, resolvePsRelativePath, type CompiledExcludes, type Workspace } from './workspace';
 
 async function fileExists(p: string): Promise<boolean> {
   if (isUncPath(p)) return false;
@@ -44,16 +43,16 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
   const manifestDiags = vscode.languages.createDiagnosticCollection('openps-manifest');
   const codeLensEmitter = new vscode.EventEmitter<void>();
   const validateTimers = new Map<string, NodeJS.Timeout>();
-  const excludeCache = new Map<string, RegExp[]>();
+  const excludeCache = new Map<string, CompiledExcludes>();
   let disposed = false;
 
-  const getExcludes = (cfg: vscode.WorkspaceConfiguration): RegExp[] => {
+  const getExcludes = (cfg: vscode.WorkspaceConfiguration): CompiledExcludes => {
     const pats = readStringArraySetting(cfg, 'diagnostics.exclude', []);
     const key = pats.join('\0');
     let compiled = excludeCache.get(key);
     if (!compiled) {
       if (excludeCache.size >= 64) excludeCache.clear();
-      compiled = compileGlobs(pats);
+      compiled = compileExcludePair(pats);
       excludeCache.set(key, compiled);
     }
     return compiled;
@@ -66,9 +65,8 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       manifestDiags.delete(document.uri);
       return;
     }
-    const excl = getExcludes(cfg);
-    const rel = vscode.workspace.asRelativePath(document.uri, false);
-    if (matchesAny(document.uri.fsPath, excl) || (rel !== document.uri.fsPath && matchesAny(rel, excl))) {
+    const baseDir = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
+    if (matchesExcludePath(document.uri.fsPath, getExcludes(cfg), false, baseDir)) {
       manifestDiags.delete(document.uri);
       return;
     }
@@ -163,8 +161,8 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
       const top = new vscode.Range(0, 0, 0, 0);
       const lenses: vscode.CodeLens[] = [];
       if (manifest.rootModule) {
-        const targetPath = resolve(dirname(document.uri.fsPath), manifest.rootModule);
-        if (await fileExists(targetPath)) {
+        const targetPath = resolvePsRelativePath(dirname(document.uri.fsPath), manifest.rootModule);
+        if (targetPath && await fileExists(targetPath)) {
           if (token.isCancellationRequested) return [];
           lenses.push(new vscode.CodeLens(top, {
             title: vscode.l10n.t('Open {0}', manifest.rootModule),
@@ -259,7 +257,8 @@ export function registerManifestProviders(workspace: Workspace): vscode.Disposab
         collectStringLiterals(entry.value, lits);
         for (const lit of lits) {
           if (token.isCancellationRequested) return out;
-          const target = resolve(dir, lit.value);
+          const target = resolvePsRelativePath(dir, lit.value);
+          if (!target) continue;
           let exists = existsCache.get(target);
           if (exists === undefined) {
             exists = await fileExists(target);

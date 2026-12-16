@@ -12,12 +12,13 @@ import * as vscode from 'vscode';
 import { walk } from './core/ast';
 import { parse } from './core/parser';
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson, type ProfileCaller, type ProfileData, type ProfileFunction } from './core/profile';
-import { stripClixml } from './core/runtime';
+import { decodeTextBuffer, stripClixml } from './core/runtime';
 import {
   activeFolder,
   attachExitGrace,
   killProcessTree,
   psFileOf,
+  readBoundedFileBuffer,
   readBoundedFileText,
   removeTempDirAsync,
   removeTempDirSync,
@@ -257,13 +258,17 @@ export function registerProfiler(): ProfilerController {
     if (!picked?.[0]) return;
     const ticket = ++profileTicket;
     try {
-      const text = await readBoundedFileText(picked[0].fsPath, MAX_PROFILE_BYTES);
+      const res = await readBoundedFileBuffer(picked[0].fsPath, MAX_PROFILE_BYTES);
       if (disposed || ticket !== profileTicket) return;
-      if (text === undefined) {
+      if (res.status === 'tooLarge') {
         void vscode.window.showErrorMessage(vscode.l10n.t('Profile file exceeds the 32 MB size limit.'));
         return;
       }
-      const parsed = parseProfileJson(text);
+      if (res.status !== 'ok') {
+        void vscode.window.showErrorMessage(vscode.l10n.t('Could not read profile file.'));
+        return;
+      }
+      const parsed = parseProfileJson(decodeTextBuffer(res.buf));
       if (!parsed || !applyProfile(parsed, ticket)) {
         if (!disposed && ticket === profileTicket) {
           void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse profile file.'));
@@ -315,12 +320,12 @@ export function registerProfiler(): ProfilerController {
     const runDir = await mkdtemp(join(tmpdir(), 'openps-profile-'));
     activeTempDirs.add(runDir);
     try {
-      if (disposed) return;
+      if (disposed || ticket !== profileTicket) return;
       const outPath = join(runDir, 'profile.json');
       const bootstrapPath = join(runDir, 'profile.ps1');
       const psSrc = buildProfileBootstrap(uri.fsPath, outPath, execLines);
       await writeFile(bootstrapPath, `\uFEFF${psSrc}`, { encoding: 'utf8', mode: 0o600 });
-      if (disposed) return;
+      if (disposed || ticket !== profileTicket) return;
 
       let stderrOut = '';
       let cancelled = false;
@@ -329,19 +334,27 @@ export function registerProfiler(): ProfilerController {
         { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Profiling {0}...', basename(uri.fsPath)), cancellable: true },
         async (_prog, token) => {
           await new Promise<void>((res) => {
-            if (disposed || token.isCancellationRequested) {
+            if (disposed || ticket !== profileTicket || token.isCancellationRequested) {
               cancelled = true;
               res();
               return;
             }
             const errDec = new StringDecoder('utf8');
             let settled = false;
-            const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-File', bootstrapPath], {
-              cwd: targetCwd,
-              stdio: ['ignore', 'ignore', 'pipe'],
-              detached: process.platform !== 'win32',
-              windowsHide: true,
-            });
+            let proc: ChildProcess;
+            try {
+              proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-File', bootstrapPath], {
+                cwd: targetCwd,
+                stdio: ['ignore', 'ignore', 'pipe'],
+                detached: process.platform !== 'win32',
+                windowsHide: true,
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (stderrOut.length < 4096) stderrOut += msg.slice(0, 4096 - stderrOut.length);
+              res();
+              return;
+            }
             activeProcs.add(proc);
             const cancelSub = token.onCancellationRequested(() => {
               cancelled = true;

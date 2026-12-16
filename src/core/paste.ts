@@ -50,7 +50,10 @@ function rebaseUsingModule(
   }
   const fromDir = normPath(dirname(fromFsPath));
   const toDir = normPath(dirname(toFsPath));
-  if (fromDir.toLowerCase() === toDir.toLowerCase()) return { raw, target: u.target };
+  const sameDir = process.platform === 'linux'
+    ? fromDir === toDir
+    : fromDir.toLowerCase() === toDir.toLowerCase();
+  if (sameDir) return { raw, target: u.target };
   const resolved = fromDir.startsWith('//')
     ? '//' + posix.normalize(posix.join(fromDir.slice(2), normPath(u.target))).replace(/^\/+/, '')
     : posix.normalize(posix.join(fromDir, normPath(u.target)));

@@ -4,6 +4,7 @@
  */
 import type { AstNode, CommandExpr, Expr, ScriptBlockNode, ScriptDoc, Span } from './ast';
 import { eachChild } from './ast';
+import { escapePsSingle } from './runtime';
 
 export interface PesterTestNode {
   kind: 'describe' | 'context' | 'it';
@@ -176,15 +177,17 @@ export function counterpartTestBaseName(fileName: string): { isTest: boolean; ca
 export function starterPesterSource(subjectBaseName: string): string {
   const stem = subjectBaseName.replace(/\.ps[dm]?1$/i, '');
   const isModule = /\.ps[dm]1$/i.test(subjectBaseName);
+  const escFile = escapePsSingle(subjectBaseName);
+  const escStem = escapePsSingle(stem);
   const loadLine = isModule
-    ? `    Import-Module "$PSScriptRoot/${subjectBaseName}" -Force`
-    : `    . "$PSScriptRoot/${subjectBaseName}"`;
+    ? `    Import-Module (Join-Path $PSScriptRoot '${escFile}') -Force`
+    : `    . (Join-Path $PSScriptRoot '${escFile}')`;
   return [
     `BeforeAll {`,
     loadLine,
     `}`,
     ``,
-    `Describe '${stem}' {`,
+    `Describe '${escStem}' {`,
     `    It 'runs without error' {`,
     `        $true | Should -Be $true`,
     `    }`,

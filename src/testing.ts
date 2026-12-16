@@ -26,6 +26,7 @@ import {
   attachExitGrace,
   killProcessTree,
   readBoundedFileText,
+  readStringSetting,
   removeTempDirAsync,
   removeTempDirSync,
   resolvePowerShellExecutable,
@@ -359,11 +360,11 @@ export function registerTesting(workspace: Workspace): TestingController {
 
       const collect = (item: vscode.TestItem) => {
         if (excludedIds.has(item.id)) return;
-        if (item.uri) {
-          if (!firstTargetUri) firstTargetUri = item.uri;
-          targetFiles.add(item.uri.fsPath);
-        }
         if (item.children.size === 0) {
+          if (item.uri) {
+            if (!firstTargetUri) firstTargetUri = item.uri;
+            targetFiles.add(item.uri.fsPath);
+          }
           includedLeaves.push(item);
           const fn = nodeFullNames.get(item.id);
           if (fn) {
@@ -410,10 +411,12 @@ export function registerTesting(workspace: Workspace): TestingController {
         for (const leaf of includedLeaves) {
           const loc = nodeLines.get(leaf.id);
           if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+          const fn = nodeFullNames.get(leaf.id);
+          if (fn) filterFullNames.push(fn);
         }
       }
 
-      if (targetFiles.size === 0 || disposed || token.isCancellationRequested || run.token.isCancellationRequested) {
+      if (includedLeaves.length === 0 || targetFiles.size === 0 || disposed || token.isCancellationRequested || run.token.isCancellationRequested) {
         return;
       }
 
@@ -439,7 +442,7 @@ export function registerTesting(workspace: Workspace): TestingController {
         const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
         // Strictly allowlist verbosity to prevent PowerShell command injection
         const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
-        const customCmd = cfg.get<string>('pester.command', '').trim();
+        const customCmd = readStringSetting(cfg, 'pester.command');
 
         const script = buildPesterScript([...targetFiles], filterLines, filterFullNames, xmlOut, covOut, verbosity, customCmd);
         await writeFile(runnerScriptPath, `\uFEFF${script}`, { encoding: 'utf8', mode: 0o600 });
@@ -473,12 +476,21 @@ export function registerTesting(workspace: Workspace): TestingController {
           const outDec = new StringDecoder('utf8');
           const errDec = new StringDecoder('utf8');
           let settled = false;
-          const proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-File', runnerScriptPath], {
-            cwd: targetFolder?.uri.fsPath,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            detached: process.platform !== 'win32',
-            windowsHide: true,
-          });
+          let proc: ChildProcess;
+          try {
+            proc = spawn(rt.executable, ['-NoProfile', '-NonInteractive', '-File', runnerScriptPath], {
+              cwd: targetFolder?.uri.fsPath,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: process.platform !== 'win32',
+              windowsHide: true,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            stderrSummary = msg.slice(0, 512);
+            appendCapped(`Failed to start PowerShell: ${msg}\n`);
+            resolveRun();
+            return;
+          }
           activeProcs.add(proc);
           const killProc = () => killProcessTree(proc);
           const cancelSub1 = token.onCancellationRequested(killProc);
@@ -723,11 +735,11 @@ export function registerTesting(workspace: Workspace): TestingController {
 
     const collectDbg = (item: vscode.TestItem) => {
       if (excludedIds.has(item.id)) return;
-      if (item.uri) {
-        if (!firstUri) firstUri = item.uri;
-        targetFiles.add(item.uri.fsPath);
-      }
       if (item.children.size === 0) {
+        if (item.uri) {
+          if (!firstUri) firstUri = item.uri;
+          targetFiles.add(item.uri.fsPath);
+        }
         includedLeaves.push(item);
       } else {
         item.children.forEach((c) => collectDbg(c));
@@ -753,15 +765,17 @@ export function registerTesting(workspace: Workspace): TestingController {
       for (const leaf of includedLeaves) {
         const loc = nodeLines.get(leaf.id);
         if (loc) filterLines.push(`${loc.file}:${loc.line}`);
+        const fn = nodeFullNames.get(leaf.id);
+        if (fn) filters.push(fn);
       }
     }
-    if (targetFiles.size === 0) return;
+    if (includedLeaves.length === 0 || targetFiles.size === 0) return;
 
     const folder = (firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : undefined) ?? activeFolder();
     const cfg = vscode.workspace.getConfiguration('openps', firstUri ?? folder?.uri);
     const rawVerbosity = cfg.get<string>('pester.verbosity', 'Detailed');
     const verbosity = VALID_VERBOSITY.has(rawVerbosity) ? rawVerbosity : 'Detailed';
-    const customCmd = cfg.get<string>('pester.command', '').trim();
+    const customCmd = readStringSetting(cfg, 'pester.command');
 
     const debugDir = await mkdtemp(join(tmpdir(), 'openps-debug-pester-'));
     activeTempDirs.add(debugDir);
@@ -781,7 +795,8 @@ export function registerTesting(workspace: Workspace): TestingController {
         ? `$cfg.Filter.FullName = @(${filters.map((f) => psQuote(`*${f}*`)).join(', ')})`
         : '';
     const invokeV5 = customCmd ? `& ${psQuote(customCmd)} -Configuration $cfg` : `Invoke-Pester -Configuration $cfg`;
-    const invokeV4 = customCmd ? `& ${psQuote(customCmd)} -Script @(${paths})` : `Invoke-Pester -Script @(${paths})`;
+    const testNameArg = filters.length > 0 ? ` -TestName @(${filters.map((f) => psQuote(`*${f}*`)).join(', ')})` : '';
+    const invokeV4 = customCmd ? `& ${psQuote(customCmd)} -Script @(${paths})${testNameArg}` : `Invoke-Pester -Script @(${paths})${testNameArg}`;
     const runnerSrc = [
       `$ProgressPreference = 'SilentlyContinue'`,
       `if (Get-Command New-PesterConfiguration -ErrorAction SilentlyContinue) {`,

@@ -11,7 +11,6 @@ import { codeActions, expandAllAliases, organizeUsings } from './core/actions';
 import { checkDoc, type Problem, type ProblemSeverity } from './core/checks';
 import { compileErrors } from './core/compile';
 import { formatOnTypeLine, formatPowerShell, formatPowerShellRange, type BraceStyle, type TextEdit } from './core/format';
-import { compileGlobs, matchesAny } from './core/glob';
 import { discoverPesterTests, isPesterTestFile, type PesterTestNode } from './core/pester';
 import { documentLinks, foldingRanges, selectionRanges, todoMatches } from './core/ranges';
 import { decodeTextBuffer, detectTextEncoding, encodeTextBuffer, escapePsSingle } from './core/runtime';
@@ -23,9 +22,16 @@ import {
 } from './core/service';
 import type { Sym, SymKind } from './core/symbols';
 import { effectiveTargetVersion, versionErrors } from './core/versions';
-import { isUncPath, readBoundedFileBuffer, readStringArraySetting } from './launchpad';
+import { isUncPath, readBoundedFileBuffer, readStringArraySetting, readStringSetting } from './launchpad';
 import type { ToolsController } from './tools';
-import { isIndexableUri, type Workspace } from './workspace';
+import {
+  compileExcludePair,
+  isIndexableUri,
+  matchesExcludePath,
+  resolvePsRelativePath,
+  type CompiledExcludes,
+  type Workspace,
+} from './workspace';
 
 const PS_SELECTOR: vscode.DocumentSelector = { language: 'powershell' };
 const LEGEND = new vscode.SemanticTokensLegend([...SEMANTIC_TOKEN_TYPES], [...SEMANTIC_TOKEN_MODIFIERS]);
@@ -112,7 +118,7 @@ async function resolveExistingFileLink(fullPath: string): Promise<string | undef
 }
 
 /** Formats a renamed variable, parameter (`-Name`), quoted splat key, or symbol preserving syntax wrappers. */
-function formatVarRenameReplacement(orig: string, cleanNew: string): string {
+function formatVarRenameReplacement(orig: string, cleanNew: string, isObjProp = false): string {
   if (orig.startsWith('-')) return `-${cleanNew}`;
   if (orig.startsWith("'") && orig.endsWith("'")) {
     return `'${escapePsSingle(cleanNew)}'`;
@@ -122,6 +128,7 @@ function formatVarRenameReplacement(orig: string, cleanNew: string): string {
   }
   const sigil = orig.startsWith('@') ? '@' : orig.startsWith('$') ? '$' : '';
   if (!sigil) {
+    if (isObjProp) return /[^A-Za-z0-9_]/.test(cleanNew) ? `'${escapePsSingle(cleanNew)}'` : cleanNew;
     return /\s/.test(cleanNew) ? `'${escapePsSingle(cleanNew)}'` : cleanNew;
   }
   const body = orig.slice(1);
@@ -271,14 +278,14 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   // Multi-root-safe cache of compiled diagnostics.exclude globs
-  const diagExcludeCache = new Map<string, RegExp[]>();
-  const getDiagExcludes = (cfg: vscode.WorkspaceConfiguration): RegExp[] => {
+  const diagExcludeCache = new Map<string, CompiledExcludes>();
+  const getDiagExcludes = (cfg: vscode.WorkspaceConfiguration): CompiledExcludes => {
     const pats = readStringArraySetting(cfg, 'diagnostics.exclude', []);
     const key = pats.join('\0');
     let cached = diagExcludeCache.get(key);
     if (!cached) {
       if (diagExcludeCache.size >= 64) diagExcludeCache.clear();
-      cached = compileGlobs(pats);
+      cached = compileExcludePair(pats);
       diagExcludeCache.set(key, cached);
     }
     return cached;
@@ -287,11 +294,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   const isDiagExcludedOrDisabled = (uri: vscode.Uri): boolean => {
     const cfg = vscode.workspace.getConfiguration('openps', uri);
     if (!cfg.get<boolean>('diagnostics.enable', true)) return true;
-    const excl = getDiagExcludes(cfg);
     if (uri.scheme === 'file') {
-      if (matchesAny(uri.fsPath, excl)) return true;
-      const rel = vscode.workspace.asRelativePath(uri, false);
-      if (rel !== uri.fsPath && matchesAny(rel, excl)) return true;
+      const baseDir = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+      if (matchesExcludePath(uri.fsPath, getDiagExcludes(cfg), false, baseDir)) return true;
     }
     return false;
   };
@@ -306,11 +311,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   const computeProblems = (open: OpenDoc, uri: vscode.Uri): Problem[] => {
     const cfg = vscode.workspace.getConfiguration('openps', uri);
     if (!cfg.get<boolean>('diagnostics.enable', true)) return [];
-    const excl = getDiagExcludes(cfg);
     if (uri.scheme === 'file') {
-      if (matchesAny(uri.fsPath, excl)) return [];
-      const rel = vscode.workspace.asRelativePath(uri, false);
-      if (rel !== uri.fsPath && matchesAny(rel, excl)) return [];
+      const baseDir = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+      if (matchesExcludePath(uri.fsPath, getDiagExcludes(cfg), false, baseDir)) return [];
     }
 
     const problems: Problem[] = [];
@@ -321,7 +324,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       for (const c of compileErrors(open.doc)) {
         problems.push({ code: 'compile', severity: 'error', start: c.start, end: c.end, message: c.message });
       }
-      const configuredVer = cfg.get<string>('powershell.targetVersion', '');
+      const configuredVer = readStringSetting(cfg, 'powershell.targetVersion');
       const manifest = uri.scheme === 'file' ? workspace.manifestFor(uri) : undefined;
       const targetVer = effectiveTargetVersion(open.doc, configuredVer, manifest, workspace.getDetectedRuntimeVersion());
       for (const v of versionErrors(open.doc, targetVer)) {
@@ -516,7 +519,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           : [{ label: sig.label, documentation: sig.documentation, parameters: sig.parameters }];
         help.signatures = list.map((ov) => {
           const info = new vscode.SignatureInformation(ov.label, ov.documentation ? new vscode.MarkdownString(ov.documentation) : undefined);
-          info.parameters = ov.parameters.map((p) => new vscode.ParameterInformation(p.label, p.documentation));
+          info.parameters = ov.parameters.map((p) => new vscode.ParameterInformation(p.labelOffsets ?? p.label, p.documentation));
           return info;
         });
         help.activeSignature = sig.activeSignature ?? 0;
@@ -757,11 +760,22 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanNew)) return undefined;
         } else if (res.sym.kind === 'function' || res.sym.kind === 'filter') {
           if (/[\s'"$;{}()|&<>`\\/]/.test(cleanNew)) return undefined;
+        } else if (res.sym.kind === 'parameter') {
+          if (!/^[A-Za-z0-9_]+$/.test(cleanNew)) return undefined;
+        } else if (res.sym.kind === 'variable') {
+          if (cleanNew.includes(':')) return undefined;
         }
       } else if (res.kind === 'param') {
         if (res.cmd.isStub || res.viaAlias) return undefined;
         if (!/^[A-Za-z0-9_]+$/.test(cleanNew)) return undefined;
+      } else if (res.kind === 'local') {
+        if (res.local.isParam) {
+          if (!/^[A-Za-z0-9_]+$/.test(cleanNew)) return undefined;
+        } else if (cleanNew.includes(':')) {
+          return undefined;
+        }
       }
+      const isObjProp = res.kind === 'objprop';
       const edit = new vscode.WorkspaceEdit();
       const visited = new Set<string>();
       const applyHits = (d: OpenDoc) => {
@@ -770,7 +784,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const uri = vscode.Uri.parse(d.doc.uri);
         for (const hit of workspace.service.referencesInDoc(d, res, { forRename: true })) {
           const orig = d.doc.text.slice(hit.start, hit.end);
-          const replacement = formatVarRenameReplacement(orig, cleanNew);
+          const replacement = formatVarRenameReplacement(orig, cleanNew, isObjProp);
           edit.replace(uri, workspace.rangeOf(d, hit), replacement);
         }
       };
@@ -1317,7 +1331,8 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
             // Skip malformed URI targets
           }
         } else if (dir) {
-          const full = resolve(dir, l.target);
+          const full = resolvePsRelativePath(dir, l.target);
+          if (!full) continue;
           let resolvedFile: string | undefined;
           if (resolvedCache.has(full)) {
             resolvedFile = resolvedCache.get(full);
@@ -1416,6 +1431,17 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
         // Surface PSScriptAnalyzer SuggestedCorrections as native Quick Fixes
         for (const corr of tools.getCorrections(document.uri, range)) {
+          if (
+            corr.startLine < 0
+            || corr.endLine < corr.startLine
+            || corr.endLine >= document.lineCount
+            || corr.startColumn < 0
+            || corr.endColumn < 0
+            || corr.startColumn > document.lineAt(corr.startLine).text.length
+            || corr.endColumn > document.lineAt(corr.endLine).text.length
+          ) {
+            continue;
+          }
           const act = new vscode.CodeAction(`PSScriptAnalyzer: ${corr.description}`, vscode.CodeActionKind.QuickFix);
           const corrRange = new vscode.Range(corr.startLine, corr.startColumn, corr.endLine, corr.endColumn);
           const matched = context.diagnostics.filter((d) => d.source === 'PSScriptAnalyzer' && d.range.intersection(corrRange));
@@ -1548,7 +1574,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       if (u.usingKind === 'module' && dir) {
         const cleaned = u.target.replace(/^\$\{?psscriptroot\}?[\\/]/i, './');
         if (cleaned.includes('/') || cleaned.includes('\\') || /\.ps[dm]1$/i.test(cleaned)) {
-          targetPath = resolve(dir, cleaned);
+          targetPath = resolvePsRelativePath(dir, cleaned);
         }
       }
       items.push({
@@ -1562,7 +1588,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       let targetPath: string | undefined;
       if (dir) {
         const cleaned = d.target.replace(/^\$\{?psscriptroot\}?[\\/]/i, './');
-        if (!cleaned.includes('$')) targetPath = resolve(dir, cleaned);
+        if (!cleaned.includes('$')) targetPath = resolvePsRelativePath(dir, cleaned);
       }
       items.push({
         label: `. ${d.raw}`,
@@ -1619,7 +1645,8 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       const matchesTarget = (rawTarget: string): boolean => {
         const cleaned = rawTarget.replace(/^\$\{?psscriptroot\}?[\\/]/i, './');
         if (cleaned.includes('/') || cleaned.includes('\\') || /\.ps[dm]?1$/i.test(cleaned)) {
-          return resolve(fileDir, cleaned).toLowerCase() === targetPath;
+          const resolved = resolvePsRelativePath(fileDir, cleaned);
+          return resolved !== undefined && resolved.toLowerCase() === targetPath;
         }
         return cleaned.toLowerCase() === targetStem || cleaned.toLowerCase() === targetBase;
       };
@@ -1693,6 +1720,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           cancellable: true,
         },
         async (progress, token) => {
+          const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
           const total = Math.max(1, uris.length);
           let sliceStart = Date.now();
           for (let i = 0; i < uris.length; i++) {
@@ -1700,12 +1728,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
             const uriStr = uris[i];
             const uri = vscode.Uri.parse(uriStr);
             const cfg = vscode.workspace.getConfiguration('openps', uri);
-            const excl = getDiagExcludes(cfg);
             if (uri.scheme === 'file') {
               if (isUncPath(uri.fsPath)) continue;
-              if (matchesAny(uri.fsPath, excl)) continue;
-              const rel = vscode.workspace.asRelativePath(uri, false);
-              if (rel !== uri.fsPath && matchesAny(rel, excl)) continue;
+              const baseDir = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+              if (matchesExcludePath(uri.fsPath, getDiagExcludes(cfg), false, baseDir)) continue;
             }
             const editorCfg = vscode.workspace.getConfiguration('editor', uri);
             const rawTab = editorCfg.get<unknown>('tabSize', 4);
@@ -1735,7 +1761,18 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
               if (disposed || token.isCancellationRequested) return true;
               if (readRes && readRes.status === 'ok') {
                 const encoding = detectTextEncoding(readRes.buf);
-                const text = decodeTextBuffer(readRes.buf);
+                let text: string;
+                if (encoding === 'utf8' || encoding === 'utf8-bom') {
+                  const payload = encoding === 'utf8-bom' ? readRes.buf.subarray(3) : readRes.buf;
+                  try {
+                    text = strictUtf8.decode(payload);
+                  } catch {
+                    continue; // Skip legacy non-UTF-8 files rather than replacing invalid bytes with U+FFFD
+                  }
+                } else {
+                  if ((readRes.buf.byteLength - 2) % 2 !== 0) continue;
+                  text = decodeTextBuffer(readRes.buf);
+                }
                 const formatted = formatPowerShell(text, { tabSize, insertSpaces, braces, alignProperties });
                 if (formatted) {
                   const liveDocAfter = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);

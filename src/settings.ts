@@ -366,9 +366,14 @@ export function registerSettingsPage(): SettingsController {
             if (typeof msg.value !== 'boolean') { postState(); return; }
             nextVal = msg.value;
           } else if (meta.type === 'number') {
-            const num = typeof msg.value === 'number' ? msg.value : Number(msg.value);
+            if (typeof msg.value !== 'number' && (typeof msg.value !== 'string' || msg.value.trim() === '')) {
+              postState();
+              return;
+            }
+            const num = typeof msg.value === 'number' ? msg.value : Number(msg.value.trim());
             if (!Number.isFinite(num)) { postState(); return; }
-            nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
+            const intVal = Math.floor(num);
+            nextVal = meta.min !== undefined ? Math.max(meta.min, intVal) : intVal;
           } else if (meta.type === 'enum') {
             if (typeof msg.value !== 'string' || !meta.options?.some((o) => o.value === msg.value)) {
               postState();
@@ -688,9 +693,11 @@ function renderHtml(nonce: string): string {
           if (item.placeholder) inp.placeholder = item.placeholder;
           inp.onchange = () => {
             if (item.type === 'number') {
+              if (!inp.value.trim()) { render(); return; }
               const n = Number(inp.value);
-              if (!Number.isFinite(n)) return;
-              vscode.postMessage({ type: 'set', key: item.key, value: item.min !== undefined ? Math.max(item.min, n) : n });
+              if (!Number.isFinite(n)) { render(); return; }
+              const iv = Math.floor(n);
+              vscode.postMessage({ type: 'set', key: item.key, value: item.min !== undefined ? Math.max(item.min, iv) : iv });
             } else {
               vscode.postMessage({ type: 'set', key: item.key, value: inp.value });
             }
