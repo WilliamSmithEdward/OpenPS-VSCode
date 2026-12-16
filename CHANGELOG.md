@@ -2,6 +2,15 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.0.1
+
+Stability, performance, memory-safety, and security hardening across the core language engine, debugger, profiler, Pester runner, PSScriptAnalyzer integration, and VS Code providers.
+
+- **Parser, Lexer & Core Engine Hardening**: Eliminated quadratic and exponential worst-case paths across member comments, leading attribute chains, generic method type arguments, glob matching, diagnostics suppression, and AST walking; fixed mixed CR/LF here-strings, braced variable `` `u{...} `` Unicode escapes, null-conditional `?[` bracket balancing, assembly-qualified generic type arguments, byte-multiplier overflow, and prototype-safe table lookups.
+- **Formatting, Refactorings & Signature Help**: Fixed formatter memory bounds on large `switch` blocks and malformed `tabSize` settings; preserved UTF-8 BOM and UTF-16 encodings and added strict UTF-8 validation during bulk workspace formatting; prevented `Extract to local variable` from hoisting out of functions/classes/blocks and fixed `Convert to advanced function` with `@(...)`/`$(...)` defaults; added exact parameter label offsets in command-mode Signature Help for active-parameter highlighting.
+- **Debugger & Profiler Reliability**: Hardened the inline DAP bootstrap with CLR reflection helpers (immune to hashtable `Count`/`Keys` key shadowing), bounded socket drains and receive queues, safe enumerable/large-collection formatting, trimmed breakpoint conditions, clean process-tree shutdown, named-block `stopOnEntry` detection, and sanitized environment overrides; excluded profiler bootstrap frames from call stacks and guarded 4,000-entry cap attribution and overlapping runs.
+- **Workspace Indexing, Pester & PSScriptAnalyzer**: Unified declaration fingerprints and folder-rescan notifications; scoped relative exclude patterns strictly inside workspace folders and module directories so ancestor folders never suppress indexing or diagnostics; tightened bounded single-handle file reads, UNC path blocking, standalone `PSScriptAnalyzerSettings.psd1` discovery, Pester leaf exclusion and v4 `-TestName` debug filtering, Smart F8 block-comment stepping, concurrent file-move prompt handling, and Settings webview input validation.
+
 ## 1.0.0
 
 Initial stable release of OpenPS, a fast, MIT-licensed, zero-dependency PowerShell 5.1 through 7.5 extension for Visual Studio Code.
