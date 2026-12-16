@@ -39,7 +39,7 @@ export function formatRunCommand(opts: RunCommandOptions): string {
   const trimmedArgs = opts.args?.trim() ?? '';
   const call = trimmedArgs ? `${op} '${escScript}' ${trimmedArgs}` : `${op} '${escScript}'`;
   const body = opts.cwd
-    ? `Push-Location '${escapePsSingle(opts.cwd)}'; try { ${call} } finally { Pop-Location }`
+    ? `Push-Location -LiteralPath '${escapePsSingle(opts.cwd)}'; try { ${call} } finally { Pop-Location }`
     : call;
   return opts.clear ? `Clear-Host; ${body}` : body;
 }
@@ -53,9 +53,11 @@ export function splitPsArgs(raw: string): string[] {
     while (i < len && /\s/.test(raw[i])) i++;
     if (i >= len) break;
     let tok = '';
+    let sawQuote = false;
     while (i < len && !/\s/.test(raw[i])) {
       const ch = raw[i];
       if (ch === "'") {
+        sawQuote = true;
         i++;
         while (i < len) {
           if (raw[i] === "'" && raw[i + 1] === "'") {
@@ -69,6 +71,7 @@ export function splitPsArgs(raw: string): string[] {
           }
         }
       } else if (ch === '"') {
+        sawQuote = true;
         i++;
         while (i < len) {
           if (raw[i] === '`' && i + 1 < len) {
@@ -88,7 +91,7 @@ export function splitPsArgs(raw: string): string[] {
         tok += raw[i++];
       }
     }
-    if (tok.length > 0) out.push(tok);
+    if (tok.length > 0 || sawQuote) out.push(tok);
   }
   return out;
 }

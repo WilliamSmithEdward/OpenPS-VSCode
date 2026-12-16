@@ -811,7 +811,7 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
 
     // 9. Script runner helpers: formatRunCommand, splitPsArgs, nextExecutableLine
     expect(formatRunCommand({ scriptPath: "C:\\My Scripts\\Bob's.ps1", args: '-Env Prod -WhatIf', cwd: 'C:\\My Scripts', clear: true }))
-      .toBe("Clear-Host; Push-Location 'C:\\My Scripts'; try { & 'C:\\My Scripts\\Bob''s.ps1' -Env Prod -WhatIf } finally { Pop-Location }");
+      .toBe("Clear-Host; Push-Location -LiteralPath 'C:\\My Scripts'; try { & 'C:\\My Scripts\\Bob''s.ps1' -Env Prod -WhatIf } finally { Pop-Location }");
     expect(formatRunCommand({ scriptPath: '/tmp/a.ps1', dotSource: true })).toBe(". '/tmp/a.ps1'");
     expect(splitPsArgs(`-Name 'Ada ''L'' Lovelace' -Tag "hello world" -Count 3`)).toEqual([
       '-Name',
@@ -1142,12 +1142,108 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     const dapBoot = buildDebugBootstrap({ port: 9999, token: 'tok', scriptPath: 'a.ps1', breakpoints: [], deferBreakpoints: true });
     expect(dapBoot).toContain('System.Collections.ICollection');
     expect(dapBoot).toContain('System.Collections.IEnumerable');
-    expect(dapBoot).toContain('-not $script:__rxEof -and $__sock.Poll');
+    expect(dapBoot).toContain('$__sock.Poll(0, [System.Net.Sockets.SelectMode]::SelectRead)');
     expect(dapBoot).toContain('if ($null -eq $__rawInit) { return }');
     expect(dapBoot).toContain('$script:__terminated');
     expect(dapBoot).toContain('Register-OpenPsRef $res[0]');
     expect(dapBoot).toContain('$__initBpsByFile');
 
     expect(performance.now() - t0).toBeLessThan(2500);
+  });
+
+  it('hardens Round-4 refactorings, version checks, move/runtime/pester/profile/dap/signatureHelp fixes', () => {
+    const idx = new Index();
+
+    // 1. Extract to local variable never hoists outside function body and merges overlapping column-0 edits
+    const fnSrc = 'function Test-Scope {\n    Get-Date\n}\n';
+    const fnOpen = openDoc('file:///r4-scope.ps1', fnSrc);
+    const lineStart = fnSrc.indexOf('    Get-Date');
+    const lineEnd = lineStart + '    Get-Date'.length;
+    const extInFn = codeActions(fnOpen, { start: lineStart, end: lineEnd }, [], idx)
+      .find((a) => a.title.includes('Extract to local variable'));
+    expect(extInFn).toBeDefined();
+    const appliedFn = applyEdits(fnSrc, extInFn!.edits);
+    expect(appliedFn).toContain('function Test-Scope {\n    $extracted = Get-Date\n    $extracted\n}');
+    expect(parse(appliedFn).errors).toEqual([]);
+
+    const wholeFnAct = codeActions(fnOpen, { start: 0, end: fnSrc.trimEnd().length }, [], idx)
+      .find((a) => a.title.includes('Extract to local variable'));
+    expect(wholeFnAct).toBeUndefined();
+
+    const col0Src = 'Get-Date\n';
+    const col0Open = openDoc('file:///r4-col0.ps1', col0Src);
+    const col0Act = codeActions(col0Open, { start: 0, end: 'Get-Date'.length }, [], idx)
+      .find((a) => a.title.includes('Extract to local variable'));
+    expect(col0Act?.edits.length).toBe(1);
+    expect(applyEdits(col0Src, col0Act!.edits)).toBe('$extracted = Get-Date\n$extracted\n');
+
+    // 2. Convert to advanced function preserves `@(...)` / `$(...)` default values
+    const advSrc = "function Get-Items($Names = @('a', 'b'), $Count = $(1 + 1)) {\n    $Names\n}\n";
+    const advOpen = openDoc('file:///r4-adv.ps1', advSrc);
+    const advAct = codeActions(advOpen, { start: 9, end: 18 }, [], idx)
+      .find((a) => a.title.includes('to advanced function'));
+    expect(advAct).toBeDefined();
+    const advOut = applyEdits(advSrc, advAct!.edits);
+    expect(advOut).toContain('[CmdletBinding()]');
+    expect(advOut).toContain('$Count = $(1 + 1)');
+    expect(parse(advOut).errors).toEqual([]);
+
+    // 3. PS 5.1 version checks skip SubExpr inside expandable strings & guard non-string parsePsVersion
+    expect(parsePsVersion(7.4 as unknown as string)).toBeUndefined();
+    const ps51 = { major: 5, minor: 1 };
+    expect(versionErrors(parse('"literal: $(\'a`e\')"'), ps51)).toEqual([]);
+    expect(versionErrors(parse('"$("`e")"'), ps51).length).toBe(1);
+
+    // 4. Linux same-directory case-only rename rewrites outgoing dot-source references
+    const outDoc = parse('. ./helper.ps1\n', 'file:///proj/Main.ps1');
+    const outEdits = movedFileOutgoingEdits(
+      outDoc,
+      '/proj/Main.ps1',
+      '/proj/Main.ps1',
+      (p) => (p === '/proj/helper.ps1' ? '/proj/Helper.ps1' : p),
+      true,
+    );
+    expect(outEdits.length).toBe(1);
+    expect(applyEdits('. ./helper.ps1\n', outEdits)).toBe('. ./Helper.ps1\n');
+
+    // 5. Runtime Push-Location -LiteralPath and empty quoted splitPsArgs
+    expect(formatRunCommand({ scriptPath: 'C:\\a[1].ps1', cwd: 'C:\\dir[1]' })).toContain("Push-Location -LiteralPath 'C:\\dir[1]'");
+    expect(splitPsArgs('-Prefix "" -Suffix \'\' -Name foo')).toEqual(['-Prefix', '', '-Suffix', '', '-Name', 'foo']);
+
+    // 6. Pester starter escapes quotes & `$` using Join-Path
+    const starter = starterPesterSource("O'Brien$1.ps1");
+    expect(starter).toContain("Join-Path $PSScriptRoot 'O''Brien$1.ps1'");
+    expect(starter).toContain("Describe 'O''Brien$1'");
+    expect(parse(starter).errors).toEqual([]);
+
+    // 7. Profiler bootstrap excludes self script and guards 4000-entry cap on active frame
+    const profBoot = buildProfileBootstrap('C:\\work\\a.ps1', 'C:\\tmp\\out.json', [1, 2]);
+    expect(profBoot).toContain('$__openps_self = $PSCommandPath');
+    expect(profBoot).toContain('if ($null -eq $topKey)');
+    expect(profBoot).toContain('$frameIdx -eq 1');
+
+    // 8. Command-mode signatureHelp emits exact parameter labelOffsets even past 8 params
+    const manyParamsSrc = 'function Invoke-Many { param($P1,$P2,$P3,$P4,$P5,$P6,$P7,$P8,$P9,$P10) }\nInvoke-Many -P10 1';
+    const manyOpen = openDoc('file:///r4-sig.ps1', manyParamsSrc);
+    const sigIdx = new Index();
+    sigIdx.set(manyOpen.info);
+    const sigSvc = new Service(sigIdx);
+    const sig = sigSvc.signatureHelp(manyOpen, manyParamsSrc.length);
+    expect(sig).toBeDefined();
+    expect(sig!.activeParameter).toBe(9);
+    const activeP = sig!.parameters[9];
+    expect(activeP.labelOffsets).toBeDefined();
+    expect(sig!.label.slice(activeP.labelOffsets![0], activeP.labelOffsets![1])).toBe(activeP.label);
+
+    // 9. DAP bootstrap Round-4 CLR helpers, queue/drain bounds, condition trim, stream clear, escaped cwd
+    const dapBoot = buildDebugBootstrap({ port: 9999, token: 'tok', scriptPath: 'a.ps1', breakpoints: [], deferBreakpoints: true });
+    expect(dapBoot).toContain('function Get-OpenPsCount($v)');
+    expect(dapBoot).toContain('function Get-OpenPsKeys($v)');
+    expect(dapBoot).toContain('$__rxQueue.Count -ge 4096');
+    expect(dapBoot).toContain('$drainedBytes -lt 65536');
+    expect(dapBoot).toContain('([string]$bp.condition).Trim()');
+    expect(dapBoot).toContain('$__ps.Streams.ClearStreams()');
+    expect(dapBoot).toContain('WildcardPattern]::Escape((Get-Location).ProviderPath)');
+    expect(dapBoot).toContain('(Get-OpenPsCount $res[0]) -gt 200');
   });
 });

@@ -167,7 +167,7 @@ export function movedFileOutgoingEdits(
       const rootStyle = detectScriptRootStyle(n.name);
       const origTarget = resolveRel(oldDocFsPath, n.name);
       const finalTarget = remapTarget ? remapTarget(origTarget) : origTarget;
-      if (oldDir === newDir && finalTarget.toLowerCase() === origTarget.toLowerCase()) return;
+      if (oldDir === newDir && pathCmpKey(finalTarget, caseSensitive) === pathCmpKey(origTarget, caseSensitive)) return;
       const nextRel = makeRel(newDocFsPath, finalTarget, rootStyle);
       if (!nextRel || normPath(n.name) === nextRel) return;
       const raw = doc.text.slice(n.nameSpan.start, n.nameSpan.end);

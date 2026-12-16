@@ -508,4 +508,57 @@ describe('PowerShell lexer and parser', () => {
     expect(parsePsNumber('1e308pb')).toBe(0);
     expect(Number.isFinite(parsePsNumber('1e308pb'))).toBe(true);
   });
+
+  it('hardens Round-4 member-comment complexity, mixed CR/LF here-strings, braced Unicode escapes, ?[ brackets, and assembly-qualified generic args', () => {
+    const t0 = performance.now();
+
+    // 1. O(N) member-comment check and no cross-line jump from `$obj.Prop\n.foo#`
+    const bigMemberHash = parse('$x' + '.a#\n'.repeat(30_000));
+    expect(bigMemberHash.root.kind).toBe('ScriptBlock');
+    const crossLine = parse('$obj.Prop\n.foo#bar\n');
+    expect(crossLine.comments).toEqual([]);
+    const sameLineComment = parse('$obj.Prop# comment\n');
+    expect(sameLineComment.comments.length).toBe(1);
+
+    // 2. Mixed CR/LF here-string preserves line 1 and expandable variable parts
+    const mixedHere = parse('@"\r$x\n"@');
+    expect(mixedHere.errors).toEqual([]);
+    const lit = mixedHere.root.statements[0]?.kind === 'ExprStmt' ? mixedHere.root.statements[0].expr : undefined;
+    expect(lit?.kind).toBe('LiteralExpr');
+    if (lit?.kind === 'LiteralExpr') {
+      expect(lit.value).toBe('$x');
+      expect(lit.parts?.some((p) => p.kind === 'VarExpr' && p.name === 'x')).toBe(true);
+    }
+
+    // 3. Unicode escape inside braced variable does not terminate `${...}` early
+    const bracedUni = parse('"${foo`u{41}bar}"');
+    expect(bracedUni.errors).toEqual([]);
+    const uniLit = bracedUni.root.statements[0]?.kind === 'ExprStmt' ? bracedUni.root.statements[0].expr : undefined;
+    if (uniLit?.kind === 'LiteralExpr') {
+      expect(uniLit.parts?.length).toBe(1);
+      expect(uniLit.parts?.[0]?.kind).toBe('VarExpr');
+      if (uniLit.parts?.[0]?.kind === 'VarExpr') {
+        expect(uniLit.parts[0].raw).toBe('${foo`u{41}bar}');
+      }
+    }
+
+    // 4. Null-conditional `?[0]` inside switch condition balances brackets cleanly
+    const sw = parse("switch ($s) { [foo?[0]::bar] { 'ok' } }");
+    expect(sw.errors).toEqual([]);
+
+    // 5. Assembly-qualified generic method type args parse cleanly while adversarial `, Version=1` stays O(N)
+    const asmGeneric = parse('[Foo]::Bar[List[[System.String, System.Private.CoreLib, Version=8.0.0.0, Culture=neutral, PublicKeyToken=7cec85d7bea7798e]]]()');
+    expect(asmGeneric.errors).toEqual([]);
+    const callStmt = asmGeneric.root.statements[0];
+    expect(callStmt?.kind).toBe('ExprStmt');
+    if (callStmt?.kind === 'ExprStmt' && callStmt.expr.kind === 'MemberExpr') {
+      expect(callStmt.expr.isCall).toBe(true);
+      expect(callStmt.expr.typeArgs?.length).toBe(1);
+    }
+
+    const evilAsm = parse('$x.m[' + 'a.m['.repeat(90) + 'a' + '.b'.repeat(20_000) + ', Version=1' + ']()'.repeat(91));
+    expect(evilAsm.root.kind).toBe('ScriptBlock');
+
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
 });

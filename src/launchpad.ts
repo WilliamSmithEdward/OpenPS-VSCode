@@ -513,7 +513,7 @@ function runPsTask(
   const exec = new vscode.ProcessExecution(exe, args, { cwd: opts?.cwd ?? folder?.uri.fsPath });
   const task = new vscode.Task({ type: 'openps', task: name }, folder ?? vscode.TaskScope.Global, name, 'OpenPS', exec);
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, clear: Boolean(opts?.clear) };
-  void vscode.tasks.executeTask(task);
+  void Promise.resolve(vscode.tasks.executeTask(task)).catch(() => undefined);
 }
 
 function formatParamHint(params: readonly ParameterNode[]): string {
@@ -552,7 +552,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     if (disposed) return;
     const activeEd = vscode.window.activeTextEditor;
     const scopeUri = activeEd?.document.languageId === 'powershell' ? activeEd.document.uri : activeFolder()?.uri;
-    const targetVer = vscode.workspace.getConfiguration('openps', scopeUri).get<string>('powershell.targetVersion', '').trim();
+    const targetVer = readStringSetting(vscode.workspace.getConfiguration('openps', scopeUri), 'powershell.targetVersion');
     const shortLabel = activeRuntime
       ? activeRuntime.version
         ? `PS ${activeRuntime.version} (${activeRuntime.isPreview ? 'Preview' : activeRuntime.edition}${activeRuntime.arch ? `, ${activeRuntime.arch}` : ''})`
@@ -782,7 +782,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   const selectTargetVerCmd = vscode.commands.registerCommand('openps.selectTargetVersion', async (preferredScope?: 'user' | 'workspace') => {
     const scopeUri = activeFolder()?.uri;
-    const currentVal = vscode.workspace.getConfiguration('openps', scopeUri).get<string>('powershell.targetVersion', '').trim();
+    const currentVal = readStringSetting(vscode.workspace.getConfiguration('openps', scopeUri), 'powershell.targetVersion');
     const rawOptions: Array<{ label: string; description: string; value: string }> = [
       { label: vscode.l10n.t('Auto'), description: vscode.l10n.t('Infer from #Requires, .psd1, or active runtime'), value: '' },
       { label: 'PowerShell 7.5', description: 'Core (latest)', value: '7.5' },
@@ -955,11 +955,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
               targetRt = best;
             } else if (choice === switchBtn) {
               targetRt = best;
-              const cfg = vscode.workspace.getConfiguration('openps', activeFolder()?.uri);
+              const cfg = vscode.workspace.getConfiguration('openps', uri);
               const target = vscode.workspace.workspaceFolders?.length
                 ? vscode.ConfigurationTarget.Workspace
                 : vscode.ConfigurationTarget.Global;
               await cfg.update('powershell.executable', best.executable, target);
+              if (target === vscode.ConfigurationTarget.Workspace && cfg.inspect('powershell.executable')?.workspaceFolderValue !== undefined) {
+                await cfg.update('powershell.executable', best.executable, vscode.ConfigurationTarget.WorkspaceFolder);
+              }
               invalidateRuntimeCache();
               await probeAndRefreshRuntime(true);
             }
@@ -1042,7 +1045,11 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     const uri = psFileOf(resource);
     if (!uri) {
       // Allow running unsaved untitled PowerShell scratch buffers directly in the console
-      const activeDoc = !resource ? vscode.window.activeTextEditor?.document : undefined;
+      const activeDoc = resource instanceof vscode.Uri && resource.scheme === 'untitled'
+        ? vscode.workspace.textDocuments.find((d) => d.uri.toString() === resource.toString())
+        : !resource
+          ? vscode.window.activeTextEditor?.document
+          : undefined;
       if (activeDoc && activeDoc.languageId === 'powershell' && activeDoc.uri.scheme === 'untitled') {
         const text = activeDoc.getText().replace(/\r\n/g, '\n').replace(/^\n+/, '').trimEnd();
         if (!text.trim()) return;
@@ -1213,9 +1220,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       const curLineObj = ed.document.lineAt(ed.selection.active.line);
       const curLine = curLineObj.text;
       const trimmedLine = curLine.trim();
-      // Do not grab an enclosing block when cursor sits on a blank or comment-only line
-      if (!trimmedLine || trimmedLine.startsWith('#')) {
-        const nextLine = nextExecutableLine(ed.document.getText().split(/\r?\n/), curLineObj.lineNumber);
+      const open = workspace.doc(ed.document);
+      const lineFirstOff = workspace.offsetOf(open, new vscode.Position(curLineObj.lineNumber, curLineObj.firstNonWhitespaceCharacterIndex));
+      const lineTrimEndOff = workspace.offsetOf(open, new vscode.Position(curLineObj.lineNumber, curLine.trimEnd().length));
+      const enclosingComment = open.doc.comments.find((c) => lineFirstOff >= c.start && lineTrimEndOff <= c.end);
+      // Do not grab an enclosing block when cursor sits on a blank or comment-only line (including inside <# ... #>)
+      if (!trimmedLine || trimmedLine.startsWith('#') || enclosingComment) {
+        const stepFromLine = enclosingComment ? workspace.rangeOf(open, enclosingComment).end.line : curLineObj.lineNumber;
+        const nextLine = nextExecutableLine(ed.document.getText().split(/\r?\n/), stepFromLine);
         if (nextLine !== undefined) {
           const targetCol = ed.document.lineAt(nextLine).firstNonWhitespaceCharacterIndex;
           const nextPos = new vscode.Position(nextLine, targetCol);
@@ -1225,7 +1237,6 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         return;
       }
       // Smart F8: jump past leading indent before resolving enclosing statement
-      const open = workspace.doc(ed.document);
       const effectiveCol = Math.max(ed.selection.active.character, curLineObj.firstNonWhitespaceCharacterIndex);
       const off = workspace.offsetOf(open, new vscode.Position(curLineObj.lineNumber, effectiveCol));
       const path = pathAt(open.doc.root, off);
@@ -1318,7 +1329,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
           }
         }
       }
-      if (!uri) {
+      if (!uri || uri.scheme !== 'file' || isUncPath(uri.fsPath)) {
         void vscode.window.showInformationMessage(vscode.l10n.t('Open a PowerShell module (.psm1 or .psd1) to import it.'));
         return;
       }
@@ -1361,7 +1372,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         await vscode.window.showTextDocument(doc);
         return;
       }
-      const found = await vscode.workspace.findFiles(`**/${cand}`, '**/node_modules/**', 5);
+      const safeGlobName = cand.replace(/[*?[\]{}]/g, '?');
+      const rawFound = await vscode.workspace.findFiles(
+        `**/${safeGlobName}`,
+        workspace.findFilesExcludeGlob(uri) ?? '**/node_modules/**',
+        20,
+      );
+      const candLower = cand.toLowerCase();
+      const found = rawFound.filter((f) => basename(f.fsPath).toLowerCase() === candLower);
       if (found.length > 0) {
         const best = found.find((f) => dirname(f.fsPath).toLowerCase() === curDir.toLowerCase()) ?? found[0];
         const doc = await vscode.workspace.openTextDocument(best);

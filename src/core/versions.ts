@@ -19,7 +19,7 @@ export interface PsVersion {
 }
 
 export function parsePsVersion(text: string | undefined): PsVersion | undefined {
-  if (!text) return undefined;
+  if (typeof text !== 'string' || !text) return undefined;
   const m = /(\d+)(?:\.(\d+))?/.exec(text.trim());
   if (!m) return undefined;
   return { major: Number(m[1]), minor: m[2] ? Number(m[2]) : 0 };
@@ -183,8 +183,22 @@ export function versionErrors(doc: ScriptDoc, target: PsVersion | undefined): Ve
     }
 
     if (need60 && node.kind === 'LiteralExpr' && node.litKind === 'string' && node.expandable) {
+      const subSpans: Array<{ start: number; end: number }> = [];
+      if (node.parts) {
+        for (const p of node.parts) {
+          if (p.kind === 'SubExpr') {
+            subSpans.push({ start: p.start - node.start, end: p.end - node.start });
+          }
+        }
+      }
+      let subIdx = 0;
       const raw = node.raw;
       for (let i = 0; i < raw.length - 1; i++) {
+        while (subIdx < subSpans.length && i >= subSpans[subIdx].end) subIdx++;
+        if (subIdx < subSpans.length && i >= subSpans[subIdx].start) {
+          i = subSpans[subIdx].end - 1;
+          continue;
+        }
         if (raw.charCodeAt(i) !== 96) continue;
         const next = raw.charCodeAt(i + 1);
         if (next === 101) {
