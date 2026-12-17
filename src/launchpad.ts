@@ -7,7 +7,7 @@
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, rmSync } from 'node:fs';
-import { access, open as fsOpen, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, open as fsOpen, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import { pathAt, walk, type AstNode, type FunctionDecl, type ParameterNode } from './core/ast';
@@ -290,7 +290,7 @@ export function removeTempDirSync(dir: string): void {
 function probePwshVersion(executable: string): Promise<{ version: string; isPreview: boolean } | undefined> {
   return new Promise((resolve) => {
     try {
-      const child = execFile(executable, ['--version'], { timeout: 3000, windowsHide: true }, (err, stdout, stderr) => {
+      const child = execFile(executable, ['--version'], { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
         activeProbeProcs.delete(child);
         if (err) {
           resolve(undefined);
@@ -326,7 +326,20 @@ async function pathAccessible(p: string): Promise<boolean> {
       await access(p, fsConstants.X_OK);
     }
     return true;
-  } catch {
+  } catch (err) {
+    // Windows MSIX / Store / WinGet App Execution Aliases (IO_REPARSE_TAG_APPEXECLINK) fail stat()
+    // with EACCES/EINVAL even though lstat() sees the reparse point and execFile()/spawn() launches it cleanly.
+    if (process.platform === 'win32') {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EINVAL' || code === 'UNKNOWN') {
+        try {
+          const lst = await lstat(p);
+          return lst.isSymbolicLink() || lst.isFile();
+        } catch {
+          return false;
+        }
+      }
+    }
     return false;
   }
 }
@@ -384,6 +397,25 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
       }
     }));
 
+    // Scan WinGet portable PowerShell packages on Windows (in case WinGet\Links is not on PATH yet)
+    const localAppWin = process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA ?? (process.env.USERPROFILE ? join(process.env.USERPROFILE, 'AppData', 'Local') : undefined))
+      : undefined;
+    if (localAppWin && !isUncPath(localAppWin)) {
+      const wingetPkgs = join(localAppWin, 'Microsoft', 'WinGet', 'Packages');
+      try {
+        const entries = await readdir(wingetPkgs, { withFileTypes: true });
+        for (const entry of entries) {
+          if ((entry.isDirectory() || entry.isSymbolicLink()) && /^microsoft\.powershell/i.test(entry.name)) {
+            enqueuePath(join(wingetPkgs, entry.name, 'pwsh.exe'));
+            enqueuePath(join(wingetPkgs, entry.name, 'pwsh-preview.exe'));
+          }
+        }
+      } catch {
+        // Ignore missing WinGet Packages directory
+      }
+    }
+
     // Scan absolute, non-UNC PATH entries (skip relative entries to prevent CWD hijacking and UNC shares to avoid SMB stalls)
     const pathEnv = process.env.PATH ?? process.env.Path ?? '';
     const pathNames = process.platform === 'win32'
@@ -418,8 +450,7 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
     }
 
     const configuredLower = configured.toLowerCase();
-    // Probe all discovered PowerShell Core executables concurrently; drop broken shims (e.g. non-functional AppExecutionAlias)
-    const probedList = await Promise.all(candidates.map(async (exe): Promise<PsRuntimeInfo | undefined> => {
+    const probeCandidate = async (exe: string): Promise<PsRuntimeInfo | undefined> => {
       const base = classifyRuntimePath(exe);
       let version = base.version;
       let isPreview = base.isPreview;
@@ -443,9 +474,37 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
         isPreview,
         source: base.source,
       };
-    }));
+    };
 
+    // Probe all discovered PowerShell Core executables concurrently; drop broken shims (e.g. non-functional AppExecutionAlias)
+    const probedList = await Promise.all(candidates.map(probeCandidate));
     const runtimes = probedList.filter((r): r is PsRuntimeInfo => r !== undefined);
+
+    // Fallback to MSIX package-family App Execution Aliases when the root WindowsApps alias is missing or disabled
+    if (localAppWin && !isUncPath(localAppWin)) {
+      const winAppsDir = join(localAppWin, 'Microsoft', 'WindowsApps');
+      const winAppsLower = `${winAppsDir.toLowerCase()}\\`;
+      const hasWinAppsStable = runtimes.some((r) => !r.isPreview && r.executable.toLowerCase().startsWith(winAppsLower));
+      const hasWinAppsPreview = runtimes.some((r) => r.isPreview && r.executable.toLowerCase().startsWith(winAppsLower));
+      const fallbacks: string[] = [];
+      if (!hasWinAppsStable) fallbacks.push(join(winAppsDir, 'Microsoft.PowerShell_8wekyb3d8bbwe', 'pwsh.exe'));
+      if (!hasWinAppsPreview) {
+        fallbacks.push(join(winAppsDir, 'Microsoft.PowerShellPreview_8wekyb3d8bbwe', 'pwsh-preview.exe'));
+        fallbacks.push(join(winAppsDir, 'Microsoft.PowerShellPreview_8wekyb3d8bbwe', 'pwsh.exe'));
+      }
+      const fallbackHits = await Promise.all(fallbacks.map(async (fb) => {
+        const fbKey = fb.toLowerCase();
+        if (seenReal.has(fbKey) || !(await pathAccessible(fb))) return undefined;
+        seenReal.add(fbKey);
+        return probeCandidate(fb);
+      }));
+      for (const hit of fallbackHits) {
+        if (!hit) continue;
+        if (hit.isPreview && runtimes.some((r) => r.isPreview && r.executable.toLowerCase().startsWith(winAppsLower))) continue;
+        runtimes.push(hit);
+      }
+    }
+
     const preferred = vscode.workspace.getConfiguration('openps').get<'auto' | 'Core' | 'Desktop'>('powershell.edition', 'auto');
     const sorted = sortRuntimes(runtimes, preferred);
     if (runtimeCacheGen === gen) {
@@ -696,6 +755,18 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   const selectRuntimeCmd = vscode.commands.registerCommand('openps.selectRuntime', async (preferredScope?: 'user' | 'workspace') => {
     const runtimes = await discoverRuntimes(true);
     detectedCount = runtimes.length;
+    const scopeUriInit = activeFolder()?.uri;
+    const initCfg = vscode.workspace.getConfiguration('openps', scopeUriInit);
+    if (!readConfiguredExecutable(initCfg)) {
+      const preferred = initCfg.get<'auto' | 'Core' | 'Desktop'>('powershell.edition', 'auto');
+      const best = sortRuntimes(runtimes, preferred)[0];
+      if (best && best.executable.toLowerCase() !== activeRuntime?.executable.toLowerCase()) {
+        activeRuntime = best;
+        workspace.setDetectedRuntimeVersion(activeRuntime.version);
+        void vscode.commands.executeCommand('setContext', 'openps.pwshFound', true);
+        renderStatus();
+      }
+    }
     const activeLower = activeRuntime?.executable.toLowerCase();
     type PickItem = vscode.QuickPickItem & { executable?: string; browse?: boolean; reset?: boolean };
     const picks: PickItem[] = runtimes.map((r) => {
