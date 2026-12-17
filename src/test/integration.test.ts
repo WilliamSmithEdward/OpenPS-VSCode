@@ -1,5 +1,6 @@
 import * as assert from 'node:assert';
 import { readFileSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import type { OpenPsApi } from '../extension';
@@ -216,6 +217,32 @@ suite('OpenPS VS Code integration', () => {
   test('opens native-themed OpenPS Settings webview', async () => {
     await vscode.commands.executeCommand('openps.openSettings');
     assert.strictEqual(api.settingsOpen(), true);
+  });
+
+  test('discovers installed PowerShell runtimes including WindowsApps MSIX / WinGet aliases', async () => {
+    const rts = await api.runtimes();
+    assert.ok(Array.isArray(rts), 'Expected runtimes() to return an array');
+    if (process.platform === 'win32') {
+      assert.ok(rts.length >= 1, 'Expected at least Windows PowerShell on Windows');
+      const localApp = process.env.LOCALAPPDATA;
+      if (localApp) {
+        const winAppsPwsh = join(localApp, 'Microsoft', 'WindowsApps', 'pwsh.exe');
+        let hasAlias = false;
+        try {
+          const st = await lstat(winAppsPwsh);
+          hasAlias = st.isSymbolicLink() || st.isFile();
+        } catch {
+          hasAlias = false;
+        }
+        if (hasAlias) {
+          const found = rts.find((r) => r.executable.toLowerCase() === winAppsPwsh.toLowerCase());
+          assert.ok(found, `Expected WindowsApps AppExecutionAlias to be discovered: ${winAppsPwsh}`);
+          assert.strictEqual(found!.edition, 'Core');
+          assert.ok(found!.version && /^\d+\.\d+/.test(found!.version), `Expected probed PowerShell version, got ${found!.version}`);
+          assert.strictEqual(rts[0].edition, 'Core', 'PowerShell 7+ should rank ahead of Windows PowerShell 5.1');
+        }
+      }
+    }
   });
 
   test('has no unresolved %key% placeholders in package.json', () => {

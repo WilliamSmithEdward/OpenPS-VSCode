@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { registerDebugger } from './debugger';
-import { registerLaunchpad } from './launchpad';
+import { discoverRuntimes, registerLaunchpad } from './launchpad';
 import { registerManifestProviders } from './manifest';
 import { registerModuleExplorer } from './modules';
 import { registerMove } from './move';
@@ -21,6 +21,7 @@ export interface OpenPsApi {
   loadProfile(jsonText: string): boolean;
   testCount(): number;
   settingsOpen(): boolean;
+  runtimes(): Promise<Array<{ executable: string; edition: string; version?: string; source?: string }>>;
 }
 
 export function activate(context: vscode.ExtensionContext): OpenPsApi {
@@ -72,5 +73,11 @@ export function activate(context: vscode.ExtensionContext): OpenPsApi {
     loadProfile: (jsonText) => profiler.loadProfileText(jsonText),
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
+    runtimes: async () => (await discoverRuntimes(true)).map((r) => ({
+      executable: r.executable,
+      edition: r.edition,
+      version: r.version,
+      source: r.source,
+    })),
   };
 }

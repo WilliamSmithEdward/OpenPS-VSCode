@@ -830,10 +830,16 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     expect(formatRuntimeLabel({ ...x86Core, version: '7.5.0' })).toBe('PowerShell 7.5.0 (Core, x86)');
     expect(classifyRuntimePath('C:\\Users\\u\\scoop\\shims\\pwsh.exe').source).toBe('Scoop');
     expect(classifyRuntimePath('C:\\Users\\u\\.dotnet\\tools\\pwsh.exe').source).toBe('.NET Tool');
+    expect(classifyRuntimePath('C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe').source).toBe('MSIX / Store');
+    expect(classifyRuntimePath('C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Links\\pwsh.exe').source).toBe('WinGet');
+    expect(classifyRuntimePath('C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShellPreview_8wekyb3d8bbwe\\pwsh.exe').isPreview).toBe(true);
     expect(classifyRuntimePath('/opt/homebrew/bin/pwsh').arch).toBe('arm64');
     expect(sideBySideSearchDirs('win32', { ProgramFiles: 'C:\\Program Files' })).toContain('C:\\Program Files\\PowerShell');
     expect(sideBySideSearchDirs('linux', {})).toContain('/opt/microsoft/powershell');
-    expect(wellKnownRuntimePaths('win32', { LOCALAPPDATA: 'C:\\Local', USERPROFILE: 'C:\\User' }).some((p) => p.includes('pwsh-preview.exe'))).toBe(true);
+    const winPaths = wellKnownRuntimePaths('win32', { USERPROFILE: 'C:\\User' });
+    expect(winPaths).toContain('C:\\User\\AppData\\Local\\Microsoft\\WinGet\\Links\\pwsh.exe');
+    expect(winPaths).toContain('C:\\User\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe');
+    expect(winPaths.some((p) => p.includes('pwsh-preview.exe'))).toBe(true);
 
     const installed: PsRuntimeInfo[] = [
       { id: 'ps51', label: 'Windows PowerShell 5.1 (Desktop)', executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', edition: 'Desktop', version: '5.1' },

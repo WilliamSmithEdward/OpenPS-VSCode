@@ -264,9 +264,10 @@ export function formatRuntimeLabel(info: Pick<PsRuntimeInfo, 'edition' | 'versio
   return info.version ? `PowerShell ${info.version} (${tagText})` : `PowerShell 7 (${tagText})`;
 }
 
-/** Detects a concise install-source tag from an executable path (e.g. `Windows Store`, `Scoop`, `.NET Tool`). */
+/** Detects a concise install-source tag from an executable path (e.g. `MSIX / Store`, `WinGet`, `Scoop`, `.NET Tool`). */
 function detectInstallSource(normLower: string): string | undefined {
-  if (normLower.includes('/windowsapps/')) return 'Windows Store';
+  if (normLower.includes('/windowsapps/')) return 'MSIX / Store';
+  if (normLower.includes('/winget/')) return 'WinGet';
   if (normLower.includes('/scoop/')) return 'Scoop';
   if (normLower.includes('/chocolatey/')) return 'Chocolatey';
   if (normLower.includes('/.dotnet/tools/')) return '.NET Tool';
@@ -280,7 +281,11 @@ function detectInstallSource(normLower: string): string | undefined {
 export function classifyRuntimePath(exePath: string): Omit<PsRuntimeInfo, 'id'> {
   const norm = exePath.replace(/\\/g, '/').toLowerCase();
   const isWindowsPs = /(?:^|\/)powershell(?:\.exe)?$/.test(norm);
-  const isPreview = norm.includes('7-preview') || norm.includes('pwsh-preview') || norm.includes('pwsh-beta') || norm.includes('-preview/');
+  const isPreview = norm.includes('7-preview')
+    || norm.includes('pwsh-preview')
+    || norm.includes('pwsh-beta')
+    || norm.includes('-preview/')
+    || norm.includes('powershellpreview');
   const isX86 = norm.includes('syswow64') || norm.includes('program files (x86)') || /(?:^|\/)x86(?:\/|$)/.test(norm);
   const isArm64 = /(?:^|\/)arm64(?:\/|$)/.test(norm) || norm.includes('/opt/homebrew/');
   const arch: PsRuntimeInfo['arch'] = isX86 ? 'x86' : isArm64 ? 'arm64' : undefined;
@@ -345,8 +350,8 @@ export function wellKnownRuntimePaths(
     const pf = env.ProgramFiles ?? 'C:\\Program Files';
     const pf86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
     const sysRoot = env.SystemRoot ?? 'C:\\Windows';
-    const localApp = env.LOCALAPPDATA;
     const userProfile = env.USERPROFILE;
+    const localApp = env.LOCALAPPDATA ?? (userProfile ? `${userProfile}\\AppData\\Local` : undefined);
     const progData = env.ProgramData ?? 'C:\\ProgramData';
 
     out.push(`${pf}\\PowerShell\\7\\pwsh.exe`);
@@ -354,6 +359,8 @@ export function wellKnownRuntimePaths(
     out.push(`${pf}\\PowerShell\\7-preview\\pwsh.exe`);
     if (localApp) {
       out.push(`${localApp}\\Microsoft\\powershell\\pwsh.exe`);
+      out.push(`${localApp}\\Microsoft\\WinGet\\Links\\pwsh.exe`);
+      out.push(`${localApp}\\Microsoft\\WinGet\\Links\\pwsh-preview.exe`);
       out.push(`${localApp}\\Microsoft\\WindowsApps\\pwsh.exe`);
       out.push(`${localApp}\\Microsoft\\WindowsApps\\pwsh-preview.exe`);
     }
@@ -492,7 +499,7 @@ export function sortRuntimes(
       const m = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(r.version);
       if (m) s += Number(m[1]) * 2 + Number(m[2]) * 0.1 + (m[3] ? Number(m[3]) * 0.001 : 0);
     }
-    if (/windowsapps[\\/]pwsh\.exe$/i.test(r.executable)) s -= 0.0001;
+    if (/windowsapps[\\/]/i.test(r.executable)) s -= 0.0001;
     return s;
   };
   return [...runtimes].sort((a, b) => score(b) - score(a));
