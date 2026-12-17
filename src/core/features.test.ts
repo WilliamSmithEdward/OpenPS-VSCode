@@ -24,7 +24,7 @@ import {
 } from './pester';
 import { buildProfileBootstrap, formatDurationUs, parseProfileJson } from './profile';
 import { documentLinks, foldingRanges, selectionRanges, todoMatches } from './ranges';
-import { checkRuntimeCompatibility, classifyRuntimePath, decodeTextBuffer, detectTextEncoding, encodeTextBuffer, escapePsSingle, findBestMatchingRuntime, formatRunCommand, formatRuntimeLabel, nextExecutableLine, parsePwshVersionOutput, sideBySideSearchDirs, sortRuntimes, splitPsArgs, stripClixml, wellKnownRuntimePaths, type PsRuntimeInfo } from './runtime';
+import { checkRuntimeCompatibility, classifyRuntimePath, decodeTextBuffer, detectTextEncoding, encodeTextBuffer, escapePsSingle, findBestMatchingRuntime, formatRunCommand, formatRuntimeLabel, nextExecutableLine, parsePwshVersionOutput, parseWindowsRegistryRuntimePaths, sideBySideSearchDirs, sortRuntimes, splitPsArgs, stripClixml, wellKnownRuntimePaths, type PsRuntimeInfo } from './runtime';
 import { openDoc, Service } from './service';
 import { normalizeTypeName } from './symbols';
 import { parseScriptAnalyzerJson, rewriteEdits } from './tools';
@@ -836,10 +836,43 @@ describe('Manifest, Pester, Profiler, PSScriptAnalyzer, Runtime, Move, Paste, Ra
     expect(classifyRuntimePath('/opt/homebrew/bin/pwsh').arch).toBe('arm64');
     expect(sideBySideSearchDirs('win32', { ProgramFiles: 'C:\\Program Files' })).toContain('C:\\Program Files\\PowerShell');
     expect(sideBySideSearchDirs('linux', {})).toContain('/opt/microsoft/powershell');
-    const winPaths = wellKnownRuntimePaths('win32', { USERPROFILE: 'C:\\User' });
+    const winPaths = wellKnownRuntimePaths('win32', {
+      ProgramFiles: 'C:\\Program Files (x86)',
+      ProgramW6432: 'C:\\Program Files',
+      USERPROFILE: 'C:\\User',
+      ProgramData: 'C:\\ProgramData',
+    });
+    expect(winPaths).toContain('C:\\Program Files\\PowerShell\\7\\pwsh.exe');
+    expect(winPaths).toContain('C:\\User\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe');
     expect(winPaths).toContain('C:\\User\\AppData\\Local\\Microsoft\\WinGet\\Links\\pwsh.exe');
     expect(winPaths).toContain('C:\\User\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe');
+    expect(winPaths).toContain('C:\\ProgramData\\scoop\\shims\\pwsh.exe');
     expect(winPaths.some((p) => p.includes('pwsh-preview.exe'))).toBe(true);
+    expect(sideBySideSearchDirs('win32', {
+      ProgramFiles: 'C:\\Program Files (x86)',
+      ProgramW6432: 'C:\\Program Files',
+      USERPROFILE: 'C:\\User',
+    })).toEqual(expect.arrayContaining([
+      'C:\\Program Files\\PowerShell',
+      'C:\\User\\AppData\\Local\\Programs\\PowerShell',
+    ]));
+
+    const regSample = [
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions\\guid-1',
+      '    InstallLocation    REG_SZ    D:\\Tools\\PowerShell\\7\\',
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions\\guid-2',
+      '    InstallLocation    REG_EXPAND_SZ    %ProgramFiles%\\PowerShell\\7-preview\\',
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh.exe',
+      '    (Default)    REG_SZ    "E:\\Custom PS\\pwsh.exe"',
+      '    (Default)    REG_SZ    \\\\evil\\share\\pwsh.exe',
+      '    (Default)    REG_EXPAND_SZ    %MISSING_VAR%\\pwsh.exe',
+    ].join('\r\n');
+    expect(parseWindowsRegistryRuntimePaths(regSample, { ProgramFiles: 'C:\\Program Files' })).toEqual([
+      'D:\\Tools\\PowerShell\\7\\pwsh.exe',
+      'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe',
+      'C:\\Program Files\\PowerShell\\7-preview\\pwsh-preview.exe',
+      'E:\\Custom PS\\pwsh.exe',
+    ]);
 
     const installed: PsRuntimeInfo[] = [
       { id: 'ps51', label: 'Windows PowerShell 5.1 (Desktop)', executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', edition: 'Desktop', version: '5.1' },

@@ -41,9 +41,12 @@ dependencies.
    section into a `## X.Y.Z` section: Publish takes the release notes from it
    and fails without one. Merge that to `main`.
 3. Tag the merged commit `vX.Y.Z` and push the tag. Publish builds the VSIX in
-   CI, scans it, signs its provenance and creates the GitHub release.
-4. Publish the VSIX from the release to the Marketplace by hand, with
-   `--packagePath`. Never publish a local build.
+   CI, scans it, signs its provenance, creates the GitHub release, and
+   publishes that exact VSIX to the VS Code Marketplace via OIDC Trusted
+   Publishing (`environment: marketplace`).
+4. Never publish a local build. If a manual fallback upload is ever needed,
+   download the VSIX from the GitHub release and publish it with
+   `--packagePath`.
 
 <!-- repo-standards:begin. Copied from WilliamSmithEdward/repo-standards, templates/agents/AGENTS-block.md. Change it there; the weekly rescan fails a copy that differs. -->
 ## Releases, CI and security

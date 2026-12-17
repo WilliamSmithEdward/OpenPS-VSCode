@@ -2,6 +2,14 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.0.2
+
+Improved Windows PowerShell 7 discovery across WinGet, MSIX / Microsoft Store, portable, and custom MSI installations.
+
+- **WinGet / MSIX / Store App Execution Aliases**: Fixed `pathAccessible()` on Windows to fall back to `lstat()` when `stat()` throws `EACCES`/`EPERM`/`EINVAL`/`UNKNOWN` on `IO_REPARSE_TAG_APPEXECLINK` reparse points under `%LOCALAPPDATA%\Microsoft\WindowsApps`, and added fallback detection for MSIX package-family aliases (`Microsoft.PowerShell_8wekyb3d8bbwe` and `Microsoft.PowerShellPreview_8wekyb3d8bbwe`) without duplicating working root aliases.
+- **WinGet Portable, Custom MSI & Windows Registry Discovery**: Added candidate scanning for `%LOCALAPPDATA%\Microsoft\WinGet\Links`, `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Microsoft.PowerShell*` (including 1-level nested archive folders), `ProgramW6432`, `%LOCALAPPDATA%\Programs\PowerShell`, global Scoop (`%ProgramData%\scoop`), and Windows Registry (`PowerShellCore\InstalledVersions` and `App Paths\pwsh*.exe`) with `REG_EXPAND_SZ` expansion.
+- **Cold-Start Probe Resilience & Picker Refresh**: Raised the `pwsh --version` probe timeout from 3s to 8s to tolerate cold-start MSIX / antivirus scans, and refreshed auto-selected runtimes immediately when opening **Select PowerShell Runtime**.
+
 ## 1.0.1
 
 Stability, performance, memory-safety, and security hardening across the core language engine, debugger, profiler, Pester runner, PSScriptAnalyzer integration, and VS Code providers.

@@ -23,6 +23,7 @@ import {
   formatRuntimeLabel,
   nextExecutableLine,
   parsePwshVersionOutput,
+  parseWindowsRegistryRuntimePaths,
   sideBySideSearchDirs,
   sortRuntimes,
   splitPsArgs,
@@ -352,6 +353,37 @@ function readConfiguredExecutable(cfg: vscode.WorkspaceConfiguration): string {
   return trimmed && (vscode.workspace.isTrusted || isAbsolute(trimmed)) ? trimmed : '';
 }
 
+/** Queries Windows Registry (`PowerShellCore\InstalledVersions` and `App Paths\pwsh*.exe`) via System32 `reg.exe`. */
+async function queryWindowsRegistryRuntimes(): Promise<string[]> {
+  if (process.platform !== 'win32') return [];
+  const regExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  const queries: string[][] = [
+    ['query', 'HKLM\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions', '/s', '/v', 'InstallLocation'],
+    ['query', 'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\PowerShellCore\\InstalledVersions', '/s', '/v', 'InstallLocation'],
+    ['query', 'HKCU\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions', '/s', '/v', 'InstallLocation'],
+    ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh.exe', '/ve'],
+    ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh-preview.exe', '/ve'],
+    ['query', 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh.exe', '/ve'],
+    ['query', 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh-preview.exe', '/ve'],
+  ];
+  const outputs = await Promise.all(queries.map((args) => new Promise<string>((resolveOut) => {
+    try {
+      const child = execFile(regExe, args, { timeout: 2500, windowsHide: true }, (_err, stdout) => {
+        activeProbeProcs.delete(child);
+        resolveOut(typeof stdout === 'string' ? stdout : '');
+      });
+      activeProbeProcs.add(child);
+    } catch {
+      resolveOut('');
+    }
+  })));
+  const out: string[] = [];
+  for (const stdout of outputs) {
+    if (stdout) out.push(...parseWindowsRegistryRuntimePaths(stdout, process.env));
+  }
+  return out;
+}
+
 /** Discovers all installed PowerShell runtimes (7+, Preview, Windows PowerShell 5.1) asynchronously without blocking the event loop. */
 export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeInfo[]> {
   if (cachedRuntimes && !forceRefresh) return cachedRuntimes;
@@ -397,24 +429,40 @@ export async function discoverRuntimes(forceRefresh = false): Promise<PsRuntimeI
       }
     }));
 
-    // Scan WinGet portable PowerShell packages on Windows (in case WinGet\Links is not on PATH yet)
+    // Scan WinGet portable PowerShell packages (including 1-level nested archive folders) and Windows Registry concurrently
     const localAppWin = process.platform === 'win32'
       ? (process.env.LOCALAPPDATA ?? (process.env.USERPROFILE ? join(process.env.USERPROFILE, 'AppData', 'Local') : undefined))
       : undefined;
-    if (localAppWin && !isUncPath(localAppWin)) {
-      const wingetPkgs = join(localAppWin, 'Microsoft', 'WinGet', 'Packages');
-      try {
-        const entries = await readdir(wingetPkgs, { withFileTypes: true });
-        for (const entry of entries) {
-          if ((entry.isDirectory() || entry.isSymbolicLink()) && /^microsoft\.powershell/i.test(entry.name)) {
-            enqueuePath(join(wingetPkgs, entry.name, 'pwsh.exe'));
-            enqueuePath(join(wingetPkgs, entry.name, 'pwsh-preview.exe'));
-          }
+    const [regPaths] = await Promise.all([
+      queryWindowsRegistryRuntimes(),
+      (async () => {
+        if (!localAppWin || isUncPath(localAppWin)) return;
+        const wingetPkgs = join(localAppWin, 'Microsoft', 'WinGet', 'Packages');
+        try {
+          const entries = await readdir(wingetPkgs, { withFileTypes: true });
+          await Promise.all(entries.map(async (entry) => {
+            if (!(entry.isDirectory() || entry.isSymbolicLink()) || !/^microsoft\.powershell/i.test(entry.name)) return;
+            const pkgDir = join(wingetPkgs, entry.name);
+            enqueuePath(join(pkgDir, 'pwsh.exe'));
+            enqueuePath(join(pkgDir, 'pwsh-preview.exe'));
+            try {
+              const subEntries = await readdir(pkgDir, { withFileTypes: true });
+              for (const sub of subEntries) {
+                if (sub.isDirectory() || sub.isSymbolicLink()) {
+                  enqueuePath(join(pkgDir, sub.name, 'pwsh.exe'));
+                  enqueuePath(join(pkgDir, sub.name, 'pwsh-preview.exe'));
+                }
+              }
+            } catch {
+              // Ignore unreadable nested directory
+            }
+          }));
+        } catch {
+          // Ignore missing WinGet Packages directory
         }
-      } catch {
-        // Ignore missing WinGet Packages directory
-      }
-    }
+      })(),
+    ]);
+    for (const p of regPaths) enqueuePath(p);
 
     // Scan absolute, non-UNC PATH entries (skip relative entries to prevent CWD hijacking and UNC shares to avoid SMB stalls)
     const pathEnv = process.env.PATH ?? process.env.Path ?? '';

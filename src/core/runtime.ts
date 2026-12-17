@@ -316,6 +316,54 @@ export function classifyRuntimePath(exePath: string): Omit<PsRuntimeInfo, 'id'> 
   return base;
 }
 
+/** Expands `%VAR%` Windows environment placeholders using case-insensitive lookup against `env`. */
+function expandWinEnv(raw: string, env: Record<string, string | undefined>): string {
+  if (!raw.includes('%')) return raw;
+  const lowerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) lowerMap.set(k.toLowerCase(), v);
+  }
+  return raw.replace(/%([^%]+)%/g, (full, name: string) => lowerMap.get(name.toLowerCase()) ?? full);
+}
+
+/**
+ * Parses `reg.exe query` output from `PowerShellCore\InstalledVersions` (`InstallLocation`)
+ * and `App Paths\pwsh*.exe` (`(Default)`), returning candidate `pwsh.exe` paths.
+ */
+export function parseWindowsRegistryRuntimePaths(
+  stdout: string,
+  env: Record<string, string | undefined> = {},
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    const k = p.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(p);
+    }
+  };
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const m = /^\s*(InstallLocation|\(Default\))\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/i.exec(rawLine);
+    if (!m) continue;
+    const keyName = m[1].toLowerCase();
+    let val = m[2].trim().replace(/^"+|"+$/g, '');
+    if (!val) continue;
+    val = expandWinEnv(val, env);
+    if (!val || val.includes('%') || /^(\\\\|\/\/)/.test(val)) continue;
+    if (keyName === 'installlocation') {
+      const dir = val.replace(/[\\/]+$/, '');
+      if (dir) {
+        add(`${dir}\\pwsh.exe`);
+        if (dir.toLowerCase().includes('preview')) add(`${dir}\\pwsh-preview.exe`);
+      }
+    } else if (/\.exe$/i.test(val)) {
+      add(val);
+    }
+  }
+  return out;
+}
+
 /** Returns parent directories whose immediate subdirectories may hold side-by-side PowerShell 7+ installs. */
 export function sideBySideSearchDirs(
   platform: NodeJS.Platform,
@@ -324,11 +372,17 @@ export function sideBySideSearchDirs(
   const out: string[] = [];
   if (platform === 'win32') {
     const pf = env.ProgramFiles ?? 'C:\\Program Files';
+    const pf64 = env.ProgramW6432;
     const pf86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    const localApp = env.LOCALAPPDATA ?? (env.USERPROFILE ? `${env.USERPROFILE}\\AppData\\Local` : undefined);
+    if (pf64 && pf64.toLowerCase() !== pf.toLowerCase()) {
+      out.push(`${pf64}\\PowerShell`);
+    }
     out.push(`${pf}\\PowerShell`);
     out.push(`${pf86}\\PowerShell`);
-    if (env.LOCALAPPDATA) {
-      out.push(`${env.LOCALAPPDATA}\\Microsoft\\powershell`);
+    if (localApp) {
+      out.push(`${localApp}\\Microsoft\\powershell`);
+      out.push(`${localApp}\\Programs\\PowerShell`);
     }
   } else if (platform === 'darwin') {
     out.push('/usr/local/microsoft/powershell');
@@ -348,16 +402,24 @@ export function wellKnownRuntimePaths(
   const out: string[] = [];
   if (platform === 'win32') {
     const pf = env.ProgramFiles ?? 'C:\\Program Files';
+    const pf64 = env.ProgramW6432;
     const pf86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
     const sysRoot = env.SystemRoot ?? 'C:\\Windows';
     const userProfile = env.USERPROFILE;
     const localApp = env.LOCALAPPDATA ?? (userProfile ? `${userProfile}\\AppData\\Local` : undefined);
     const progData = env.ProgramData ?? 'C:\\ProgramData';
 
+    if (pf64 && pf64.toLowerCase() !== pf.toLowerCase()) {
+      out.push(`${pf64}\\PowerShell\\7\\pwsh.exe`);
+      out.push(`${pf64}\\PowerShell\\7-lts\\pwsh.exe`);
+      out.push(`${pf64}\\PowerShell\\7-preview\\pwsh.exe`);
+    }
     out.push(`${pf}\\PowerShell\\7\\pwsh.exe`);
     out.push(`${pf}\\PowerShell\\7-lts\\pwsh.exe`);
     out.push(`${pf}\\PowerShell\\7-preview\\pwsh.exe`);
     if (localApp) {
+      out.push(`${localApp}\\Programs\\PowerShell\\7\\pwsh.exe`);
+      out.push(`${localApp}\\Programs\\PowerShell\\pwsh.exe`);
       out.push(`${localApp}\\Microsoft\\powershell\\pwsh.exe`);
       out.push(`${localApp}\\Microsoft\\WinGet\\Links\\pwsh.exe`);
       out.push(`${localApp}\\Microsoft\\WinGet\\Links\\pwsh-preview.exe`);
@@ -371,6 +433,8 @@ export function wellKnownRuntimePaths(
       out.push(`${userProfile}\\scoop\\apps\\pwsh\\current\\pwsh.exe`);
       out.push(`${userProfile}\\scoop\\apps\\pwsh-beta\\current\\pwsh.exe`);
     }
+    out.push(`${progData}\\scoop\\shims\\pwsh.exe`);
+    out.push(`${progData}\\scoop\\apps\\pwsh\\current\\pwsh.exe`);
     out.push(`${progData}\\chocolatey\\bin\\pwsh.exe`);
     out.push(`${pf86}\\PowerShell\\7\\pwsh.exe`);
     out.push(`${pf86}\\PowerShell\\7-preview\\pwsh.exe`);
