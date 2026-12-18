@@ -220,8 +220,12 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "localRoot": { "type": "string" },
-                    "remoteRoot": { "type": "string" }
+                    "localRoot": {
+                      "type": "string"
+                    },
+                    "remoteRoot": {
+                      "type": "string"
+                    }
                   }
                 },
                 "description": "%debuggers.openps.pathMappings.description%"
@@ -1071,6 +1075,7 @@
     "esbuild": "0.28.2",
     "fast-check": "4.11.0",
     "mocha": "12.0.3",
+    "ovsx": "1.5.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   }
