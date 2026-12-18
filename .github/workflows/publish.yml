@@ -257,7 +257,8 @@ jobs:
 
       - name: Say why nothing is uploaded
         if: env.UPLOAD != 'true'
-        run: echo "::notice::Not uploaded to Open VSX: this is a dry run, or the OPEN_VSX_PUBLISH variable is not 'true'."
+        run: |
+          echo "::notice::Not uploaded to Open VSX: this is a dry run, or the OPEN_VSX_PUBLISH variable is not 'true'."
 
       - name: Publish to Open VSX via Trusted Publishing (OIDC)
         if: env.UPLOAD == 'true'
