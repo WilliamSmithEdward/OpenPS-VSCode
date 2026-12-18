@@ -6,7 +6,8 @@ name: Publish
 # that file; this workflow then signs the VSIX's build provenance, creates
 # the GitHub release with the VSIX, the signed bundle and both reports, and
 # publishes that exact VSIX to the VS Code Marketplace via OIDC Trusted
-# Publishing (`environment: marketplace`).
+# Publishing (`environment: marketplace`) and to Open VSX via OIDC Trusted
+# Publishing (`environment: open-vsx`, while `OPEN_VSX_PUBLISH` is `true`).
 #
 # Started by hand, this is always a dry run: it builds, scans and assembles
 # the release files exactly as a release would, and uploads them as the
@@ -199,3 +200,68 @@ jobs:
         run: |
           test "$(find package -maxdepth 1 -type f -name 'openps-*.vsix' | wc -l)" = 1
           npx --no-install vsce publish --oidc --skip-duplicate --packagePath package/openps-*.vsix
+
+  # Open VSX, where VSCodium, Gitpod, Theia and other VS Code builds install
+  # from. It gets the VSIX the GitHub release carries, not a second build.
+  #
+  # There is no stored token: Open VSX exchanges this run's OIDC token for a
+  # short-lived publishing one (trusted publishing), which works only after
+  # the owner has uploaded the initial version and registered this repository
+  # and workflow file there. Until the OPEN_VSX_PUBLISH repository variable is
+  # `true`, and on every dry run, the job installs ovsx and finds the VSIX but
+  # uploads nothing.
+  open-vsx:
+    name: Publish to Open VSX
+    needs: [github-release]
+    if: ${{ !cancelled() && needs.github-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: open-vsx
+      url: https://open-vsx.org/extension/WilliamSmithE/openps
+    permissions:
+      contents: read
+      id-token: write # exchange GitHub OIDC token with Open VSX
+    env:
+      UPLOAD: >-
+        ${{ github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/')
+        && vars.OPEN_VSX_PUBLISH == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.23.2'
+          package-manager-cache: false
+
+      - name: Install ovsx from the lockfile
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install ovsx --version
+
+      - name: Download the VSIX
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: package/
+
+      - name: Find the VSIX
+        id: vsix
+        run: |
+          test "$(find package -maxdepth 1 -type f -name 'openps-*.vsix' | wc -l)" = 1
+          path=$(find package -maxdepth 1 -type f -name 'openps-*.vsix')
+          sha256sum "$path"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      - name: Say why nothing is uploaded
+        if: env.UPLOAD != 'true'
+        run: |
+          echo "::notice::Not uploaded to Open VSX: this is a dry run, or the OPEN_VSX_PUBLISH variable is not 'true'."
+
+      - name: Publish to Open VSX via Trusted Publishing (OIDC)
+        if: env.UPLOAD == 'true'
+        env:
+          VSIX: ${{ steps.vsix.outputs.path }}
+        run: npx --no-install ovsx publish --packagePath "$VSIX" --trusted-publishing --skip-duplicate

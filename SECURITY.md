@@ -114,7 +114,10 @@ reviewed again. CodeQL has no accepted list: every result fails. zizmor
 keeps its exceptions in `.github/zizmor.yml` or inline beside the line they
 excuse, each with its reason.
 
-There are no accepted findings.
+Currently, [malware-exceptions.json](.github/security/malware-exceptions.json)
+records reviewed YARA-X false positives on `cross-keychain` (a dev-only
+transitive dependency of `ovsx`, never bundled in the VSIX); Semgrep and
+`npm audit` have no accepted findings.
 
 ## Pinning and updates
 
@@ -163,9 +166,9 @@ tagged commit:
 gh attestation verify openps-<version>.vsix --repo WilliamSmithEdward/OpenPS-VSCode
 ```
 
-The Marketplace upload is by hand, of the VSIX on the release. The reports
-record the checks performed; they do not certify that no vulnerability or
-malware exists.
+The Marketplace and Open VSX uploads run in Publish via OIDC trusted
+publishing using the VSIX from the release. The reports record the checks
+performed; they do not certify that no vulnerability or malware exists.
 
 ## Repository settings
 
