@@ -1073,7 +1073,7 @@
     "@vscode/test-electron": "3.1.0",
     "@vscode/vsce": "4.1.1",
     "esbuild": "0.28.2",
-    "fast-check": "4.11.0",
+    "fast-check": "5.0.1",
     "mocha": "12.0.3",
     "ovsx": "1.5.0",
     "typescript": "7.1.2",
