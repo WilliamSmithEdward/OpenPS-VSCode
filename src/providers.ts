@@ -362,7 +362,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     if (prev) clearTimeout(prev);
     diagTimers.set(key, setTimeout(() => {
       diagTimers.delete(key);
-      if (!disposed) publishDocDiagnostics(document);
+      if (!disposed && !document.isClosed) publishDocDiagnostics(document);
     }, DIAG_DEBOUNCE_MS));
   };
 
@@ -1891,7 +1891,25 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       if (!workspace.index.files.has(uriStr)) {
         diagCollection.delete(vscode.Uri.parse(uriStr));
         problemCache.delete(uriStr);
+        return;
       }
+      // Re-evaluate a non-open workspace file changed on disk (e.g. external/Copilot disk edit or close-without-save)
+      // immediately instead of holding stale findings until the 1500ms full-workspace sweep completes.
+      if (vscode.workspace.textDocuments.some((d) => d.uri.toString() === uriStr)) return;
+      const uri = vscode.Uri.parse(uriStr);
+      if (!isIndexableUri(uri) || workspace.isStubUri(uri)) return;
+      const fCfg = vscode.workspace.getConfiguration('openps', uri);
+      if (!fCfg.get<boolean>('diagnostics.enable', true) || fCfg.get<string>('diagnostics.scope', 'open') !== 'workspace') {
+        diagCollection.delete(uri);
+        problemCache.delete(uriStr);
+        return;
+      }
+      void workspace.getDocByUri(uriStr).then((open) => {
+        if (disposed || !open) return;
+        if (vscode.workspace.textDocuments.some((d) => d.uri.toString() === uriStr)) return;
+        const problems = computeProblems(open, uri);
+        diagCollection.set(uri, problems.map((p) => toVsDiagnostic(workspace, open, p)));
+      }).catch(() => undefined);
     }),
     workspace.onDidChangeIndex(() => {
       clearCodeLensCache();

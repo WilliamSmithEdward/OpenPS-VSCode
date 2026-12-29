@@ -141,6 +141,24 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     correctionsByFile.set(normFile, items);
   };
 
+  const invalidateFileDiagnostics = (targetPath: string) => {
+    const normTarget = resolve(targetPath).toLowerCase();
+    const seq = ++seqCounter;
+    if (fileLastSeq.size >= 2000 && !fileLastSeq.has(normTarget)) {
+      const oldest = fileLastSeq.keys().next().value;
+      if (oldest !== undefined) fileLastSeq.delete(oldest);
+    }
+    fileLastSeq.set(normTarget, seq);
+    correctionsByFile.delete(normTarget);
+    const toDelete: vscode.Uri[] = [];
+    collection.forEach((uri) => {
+      if (uri.scheme === 'file' && resolve(uri.fsPath).toLowerCase() === normTarget) {
+        toDelete.push(uri);
+      }
+    });
+    for (const u of toDelete) collection.delete(u);
+  };
+
   const clearUnderPath = (targetPath: string, maxSeq?: number) => {
     const normTarget = resolve(targetPath);
     const toDelete: vscode.Uri[] = [];
@@ -339,7 +357,7 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
         }
         const bucket = byFile.get(normFile);
         if (bucket) bucket.diags.push(d);
-        else byFile.set(normFile, { uri: vscode.Uri.file(fileKey), diags: [d] });
+        else byFile.set(normFile, { uri: curDocsByPath.get(normFile)?.uri ?? vscode.Uri.file(fileKey), diags: [d] });
 
         if (item.corrections && item.corrections.length > 0) {
           const curDoc = curDocsByPath.get(normFile);
@@ -498,7 +516,8 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
 
   const onEdit = vscode.workspace.onDidChangeTextDocument((e) => {
     if (e.contentChanges.length > 0 && e.document.uri.scheme === 'file') {
-      correctionsByFile.delete(resolve(e.document.uri.fsPath).toLowerCase());
+      // Clear stale disk-based PSScriptAnalyzer findings while the buffer has unsaved edits (e.g. Copilot Edits)
+      invalidateFileDiagnostics(e.document.uri.fsPath);
     }
   });
 
@@ -506,7 +525,7 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     if (d.uri.scheme === 'file') {
       correctionsByFile.delete(resolve(d.uri.fsPath).toLowerCase());
       if (!vscode.workspace.getWorkspaceFolder(d.uri)) {
-        collection.delete(d.uri);
+        invalidateFileDiagnostics(d.uri.fsPath);
       }
     }
   });
@@ -515,9 +534,23 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     try {
       const u = vscode.Uri.parse(uriStr);
       if (u.scheme !== 'file') return;
-      correctionsByFile.delete(resolve(u.fsPath).toLowerCase());
       if (!workspace.index.files.has(uriStr)) {
         clearUnderPath(u.fsPath);
+        return;
+      }
+      // External disk change on a non-open file (e.g. Copilot Agent / terminal write): drop stale PSSA findings
+      // and re-run if scriptAnalyzer.run is onSave.
+      const isOpen = vscode.workspace.textDocuments.some(
+        (d) => d.uri.scheme === 'file' && resolve(d.uri.fsPath).toLowerCase() === resolve(u.fsPath).toLowerCase(),
+      );
+      if (!isOpen) {
+        invalidateFileDiagnostics(u.fsPath);
+        if (
+          /\.(?:ps1|psm1|psd1)$/i.test(u.fsPath)
+          && vscode.workspace.getConfiguration('openps', u).get<string>('scriptAnalyzer.run', 'never') === 'onSave'
+        ) {
+          void runScriptAnalyzer(u.fsPath, vscode.workspace.getWorkspaceFolder(u), false);
+        }
       }
     } catch { /* ignore */ }
   });

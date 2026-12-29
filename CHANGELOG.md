@@ -2,6 +2,14 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.0.3
+
+Fixed stale and duplicate diagnostics during unsaved editor edits (such as Copilot Edits) and external disk writes.
+
+- **Immediate `PSScriptAnalyzer` Diagnostic Invalidation**: Cleared stale `PSScriptAnalyzer` diagnostics and quick-fix corrections immediately when an open file receives unsaved edits or when a closed file is modified on disk, bumping the per-file sequence counter so in-flight pre-edit runs cannot resurrect old findings; re-triggered `PSScriptAnalyzer` on external disk modifications when `openps.scriptAnalyzer.run` is `onSave`.
+- **Windows Path-Casing Consistency**: Reused the open `TextDocument` URI when publishing `PSScriptAnalyzer` findings and cleared entries case-insensitively on edit and close so Windows path-casing differences cannot create duplicate or stuck Problems entries.
+- **Immediate Workspace-Scope Re-Evaluation**: Re-evaluated non-open workspace files immediately on `workspace.onDidChangeDoc` when `diagnostics.scope` is `workspace` (covering external disk writes and close-without-save rollbacks without waiting for the 1500 ms sweep), and guarded debounced publishes against closed documents.
+
 ## 1.0.2
 
 Improved Windows PowerShell 7 discovery across WinGet, MSIX / Microsoft Store, portable, and custom MSI installations.
