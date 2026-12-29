@@ -245,6 +245,55 @@ suite('OpenPS VS Code integration', () => {
     }
   });
 
+  test('evaluates new edits without duplicating diagnostics onto virtual diff snapshots and restores on rollback', async () => {
+    const buggy = '$out = @()\nforeach ($i in 1..3) {\n    $out += $i\n}\n';
+    const fixed = '$out = [System.Collections.Generic.List[object]]::new()\nforeach ($i in 1..3) {\n    $out.Add($i)\n}\n';
+
+    const doc = await vscode.workspace.openTextDocument({ language: 'powershell', content: buggy });
+    await vscode.window.showTextDocument(doc);
+    await new Promise((r) => setTimeout(r, 300));
+
+    const initialDiags = vscode.languages.getDiagnostics(doc.uri).filter((d) => d.code === 'array-addition-in-loop');
+    assert.strictEqual(initialDiags.length, 1, 'Expected 1 array-addition-in-loop diagnostic initially');
+
+    // Simulate a Copilot diff/snapshot virtual document holding the old pre-edit text
+    const scheme = 'openps-test-snapshot';
+    const providerReg = vscode.workspace.registerTextDocumentContentProvider(scheme, {
+      provideTextDocumentContent: () => buggy,
+    });
+    try {
+      const snapUri = vscode.Uri.parse(`${scheme}:/Snapshot.ps1`);
+      const snapDoc = await vscode.workspace.openTextDocument(snapUri);
+      await vscode.languages.setTextDocumentLanguage(snapDoc, 'powershell');
+      await new Promise((r) => setTimeout(r, 300));
+
+      const snapDiags = vscode.languages.getDiagnostics(snapUri);
+      assert.strictEqual(snapDiags.length, 0, `Virtual snapshot URI must not receive diagnostics, got: ${snapDiags.map((d) => d.message).join('; ')}`);
+
+      // Apply an unsaved WorkspaceEdit fixing the issue (as Copilot Edits does before Keep/Undo)
+      const fullRange = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+      const fixEdit = new vscode.WorkspaceEdit();
+      fixEdit.replace(doc.uri, fullRange, fixed);
+      assert.strictEqual(await vscode.workspace.applyEdit(fixEdit), true);
+      await new Promise((r) => setTimeout(r, 300));
+
+      const afterFixDiags = vscode.languages.getDiagnostics(doc.uri).filter((d) => d.code === 'array-addition-in-loop');
+      assert.strictEqual(afterFixDiags.length, 0, 'Expected stale diagnostic to clear on new unsaved edit');
+
+      // Roll back the edit (as Copilot Undo does) and confirm diagnostic returns without duplication
+      const fixedRange = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+      const undoEdit = new vscode.WorkspaceEdit();
+      undoEdit.replace(doc.uri, fixedRange, buggy);
+      assert.strictEqual(await vscode.workspace.applyEdit(undoEdit), true);
+      await new Promise((r) => setTimeout(r, 300));
+
+      const afterUndoDiags = vscode.languages.getDiagnostics(doc.uri).filter((d) => d.code === 'array-addition-in-loop');
+      assert.strictEqual(afterUndoDiags.length, 1, 'Expected exactly 1 diagnostic after rollback');
+    } finally {
+      providerReg.dispose();
+    }
+  });
+
   test('has no unresolved %key% placeholders in package.json', () => {
     const root = join(__dirname, '../..');
     const pkg = readFileSync(join(root, 'package.json'), 'utf8');
