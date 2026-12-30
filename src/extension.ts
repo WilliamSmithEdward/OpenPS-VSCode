@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerAgentTools } from './agentTools';
 import { registerDebugger } from './debugger';
 import { discoverRuntimes, registerLaunchpad } from './launchpad';
 import { registerManifestProviders } from './manifest';
@@ -22,6 +23,7 @@ export interface OpenPsApi {
   testCount(): number;
   settingsOpen(): boolean;
   runtimes(): Promise<Array<{ executable: string; edition: string; version?: string; source?: string }>>;
+  agentTools(): string[];
 }
 
 export function activate(context: vscode.ExtensionContext): OpenPsApi {
@@ -44,6 +46,11 @@ export function activate(context: vscode.ExtensionContext): OpenPsApi {
   push(...paste.disposables);
   const settings = registerSettingsPage();
   push(...settings.disposables);
+  const version = typeof context.extension?.packageJSON?.version === 'string'
+    ? context.extension.packageJSON.version
+    : '0.0.0';
+  const agentTools = registerAgentTools(workspace, log, version);
+  push(...agentTools.disposables);
 
   push(
     ...registerProviders(workspace, tools),
@@ -79,5 +86,6 @@ export function activate(context: vscode.ExtensionContext): OpenPsApi {
       version: r.version,
       source: r.source,
     })),
+    agentTools: () => agentTools.toolNames(),
   };
 }

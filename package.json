@@ -2,7 +2,7 @@
   "name": "openps",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -1041,6 +1041,322 @@
           }
         }
       }
+    ],
+    "languageModelTools": [
+      {
+        "name": "openps_getDiagnostics",
+        "displayName": "OpenPS: Get Diagnostics",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsDiagnostics",
+        "icon": "$(warning)",
+        "userDescription": "Run OpenPS static analysis (syntax, compile, PowerShell version checks, lints, manifest checks) on a file or workspace.",
+        "modelDescription": "Run OpenPS static analysis (syntax, compile, PowerShell 5.1-7.5 version checks, built-in lints, and .psd1 manifest checks) on a file (using live unsaved edits if open) or across the workspace without executing any scripts.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a PowerShell file (.ps1, .psm1, .psd1). Omit to check all indexed workspace files."
+            },
+            "maxFindings": {
+              "type": "number",
+              "description": "Maximum diagnostics to return (default 200)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_listSymbols",
+        "displayName": "OpenPS: List Symbols",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsSymbols",
+        "icon": "$(symbol-function)",
+        "userDescription": "List PowerShell functions, classes, enums, methods, and aliases in a file or workspace.",
+        "modelDescription": "List PowerShell functions, filters, classes, enums, methods, properties, parameters, and aliases in a specific file or across the workspace.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a PowerShell file. Omit to search across the workspace."
+            },
+            "query": {
+              "type": "string",
+              "description": "Optional substring/fuzzy filter on symbol name."
+            },
+            "includeStubs": {
+              "type": "boolean",
+              "description": "Include built-in PowerShell/Pester/.NET stub symbols (default false)."
+            },
+            "limit": {
+              "type": "number",
+              "description": "Maximum symbols to return (default 150)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_inspectSymbol",
+        "displayName": "OpenPS: Inspect Symbol",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsInspect",
+        "icon": "$(info)",
+        "userDescription": "Inspect Quick Info, signatures, comment-based help, and inferred types for a PowerShell symbol.",
+        "modelDescription": "Inspect Quick Info, parameter signatures, comment-based help, and inferred types for a PowerShell symbol at a 1-based (line, column) position or by name (works for workspace symbols and built-in PowerShell/Pester/.NET stubs).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Path to a PowerShell file (required when inspecting by line/column)."
+            },
+            "line": {
+              "type": "number",
+              "description": "1-based line number."
+            },
+            "column": {
+              "type": "number",
+              "description": "1-based column number."
+            },
+            "name": {
+              "type": "string",
+              "description": "Symbol or cmdlet/alias name to inspect across workspace and built-in stubs."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_findReferences",
+        "displayName": "OpenPS: Find References",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsReferences",
+        "icon": "$(references)",
+        "userDescription": "Find semantic cross-file references for a PowerShell symbol.",
+        "modelDescription": "Find semantic cross-file definition and references for a PowerShell symbol (case-insensitive, alias-aware, splatting-aware) at a 1-based (line, column) position or by symbol name.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Path to a PowerShell file (required when resolving by line/column)."
+            },
+            "line": {
+              "type": "number",
+              "description": "1-based line number."
+            },
+            "column": {
+              "type": "number",
+              "description": "1-based column number."
+            },
+            "name": {
+              "type": "string",
+              "description": "Optional symbol name to find references for without a file position."
+            },
+            "limit": {
+              "type": "number",
+              "description": "Maximum reference locations to return (default 200)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_getModuleInfo",
+        "displayName": "OpenPS: Get Module Info",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsModules",
+        "icon": "$(package)",
+        "userDescription": "Inspect PowerShell .psd1 manifests, exports, and dot-source/import dependencies.",
+        "modelDescription": "Inspect PowerShell module manifests (.psd1), exported functions/cmdlets/aliases, required modules, and workspace dot-source/import dependencies.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a .psd1, .psm1, or .ps1 file. Omit to list all workspace manifests."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_listPesterTests",
+        "displayName": "OpenPS: List Pester Tests",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsPesterTests",
+        "icon": "$(beaker)",
+        "userDescription": "Discover Pester Describe/Context/It tests statically without executing scripts.",
+        "modelDescription": "Discover Pester Describe/Context/It test blocks and line numbers using pure static AST analysis without executing any PowerShell scripts.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a *.Tests.ps1 file. Omit to list all Pester test files in the workspace."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_listRuntimes",
+        "displayName": "OpenPS: List PowerShell Runtimes",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsRuntimes",
+        "icon": "$(terminal-powershell)",
+        "userDescription": "List discovered PowerShell 5.1/7+ runtimes and the active selection.",
+        "modelDescription": "List installed PowerShell runtimes discovered on this machine (PowerShell 7+, Preview, Windows PowerShell 5.1) along with the active selected runtime and target version setting.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "refresh": {
+              "type": "boolean",
+              "description": "Force re-probing installed runtimes instead of using cached results (default false)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_formatDocument",
+        "displayName": "OpenPS: Format Document",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsFormat",
+        "icon": "$(wand)",
+        "userDescription": "Format a PowerShell file using OpenPS token-verified formatting.",
+        "modelDescription": "Format a PowerShell file using OpenPS token-verified formatting (OTBS/Allman/Stroustrup/Keep + hashtable alignment) and apply changes via WorkspaceEdit (supports dryRun).",
+        "inputSchema": {
+          "type": "object",
+          "required": [
+            "filePath"
+          ],
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Path to the PowerShell file to format."
+            },
+            "dryRun": {
+              "type": "boolean",
+              "description": "If true, return edit count without modifying the file (default false)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_expandAliases",
+        "displayName": "OpenPS: Expand Aliases",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsExpandAliases",
+        "icon": "$(wand)",
+        "userDescription": "Replace PowerShell cmdlet aliases with canonical cmdlet names.",
+        "modelDescription": "Replace PowerShell cmdlet aliases (gci, %, ?, ft, sls, etc.) with canonical cmdlet names across a file using AST-aware edits (supports dryRun).",
+        "inputSchema": {
+          "type": "object",
+          "required": [
+            "filePath"
+          ],
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Path to the PowerShell file."
+            },
+            "dryRun": {
+              "type": "boolean",
+              "description": "If true, preview replacements without editing the file (default false)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_renameSymbol",
+        "displayName": "OpenPS: Rename Symbol",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsRename",
+        "icon": "$(edit)",
+        "userDescription": "Semantically rename a PowerShell symbol across the workspace.",
+        "modelDescription": "Semantically rename a PowerShell function, class, parameter, or variable across the workspace using AST-backed rename and WorkspaceEdit (supports dryRun).",
+        "inputSchema": {
+          "type": "object",
+          "required": [
+            "filePath",
+            "line",
+            "column",
+            "newName"
+          ],
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Path to the PowerShell file containing the symbol."
+            },
+            "line": {
+              "type": "number",
+              "description": "1-based line number of the symbol."
+            },
+            "column": {
+              "type": "number",
+              "description": "1-based column number of the symbol."
+            },
+            "newName": {
+              "type": "string",
+              "description": "New identifier name."
+            },
+            "dryRun": {
+              "type": "boolean",
+              "description": "If true, preview affected files and edit counts without applying (default false)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_runPesterTests",
+        "displayName": "OpenPS: Run Pester Tests",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsRunPester",
+        "icon": "$(testing-run-icon)",
+        "userDescription": "Run Pester tests in a trusted workspace and return structured pass/fail results.",
+        "modelDescription": "Run Pester tests for a file or workspace folder using the active PowerShell runtime and return structured pass/fail results. Requires VS Code Workspace Trust.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a Pester test file or directory. Defaults to the active workspace folder."
+            },
+            "testName": {
+              "type": "string",
+              "description": "Optional Pester test/Describe name filter."
+            },
+            "timeoutSeconds": {
+              "type": "number",
+              "description": "Timeout in seconds (default 60, max 300)."
+            }
+          }
+        }
+      },
+      {
+        "name": "openps_runScriptAnalyzer",
+        "displayName": "OpenPS: Run PSScriptAnalyzer",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "openpsScriptAnalyzer",
+        "icon": "$(checklist)",
+        "userDescription": "Run Invoke-ScriptAnalyzer in a trusted workspace and return structured findings.",
+        "modelDescription": "Run Invoke-ScriptAnalyzer on a PowerShell file or workspace folder using the active PowerShell runtime and return structured findings. Requires VS Code Workspace Trust.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "filePath": {
+              "type": "string",
+              "description": "Optional path to a PowerShell file or directory. Defaults to the active workspace folder."
+            },
+            "timeoutSeconds": {
+              "type": "number",
+              "description": "Timeout in seconds (default 30, max 120)."
+            }
+          }
+        }
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "openps.mcpServer",
+        "label": "OpenPS PowerShell Tools"
+      }
     ]
   },
   "scripts": {
@@ -1062,7 +1378,7 @@
     "@azure/identity": {
       "@azure/msal-node": "7.1.1"
     },
-    "glob": "14.0.6",
+    "glob": "15.0.20",
     "minimatch": "11.0.31"
   },
   "devDependencies": {

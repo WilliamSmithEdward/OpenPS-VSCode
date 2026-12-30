@@ -294,6 +294,49 @@ suite('OpenPS VS Code integration', () => {
     }
   });
 
+  test('registers all 12 OpenPS LM/MCP tools and invokes read-only analysis tools in live VS Code', async () => {
+    const names = api.agentTools();
+    assert.strictEqual(names.length, 12, `Expected 12 agent tools, got ${names.length}`);
+
+    const lm = (vscode as unknown as {
+      lm?: {
+        tools?: ReadonlyArray<{ name: string }>;
+        invokeTool?: (name: string, options: { input: Record<string, unknown>; toolInvocationToken: undefined }) => Promise<{ content?: Array<{ value?: string }> }>;
+      };
+    }).lm;
+
+    if (lm?.tools && typeof lm.invokeTool === 'function') {
+      const registered = new Set(lm.tools.map((t) => t.name));
+      for (const name of names) {
+        assert.ok(registered.has(name), `Expected ${name} to be registered in vscode.lm.tools`);
+      }
+
+      const invokeJson = async (toolName: string, input: Record<string, unknown>) => {
+        const res = await lm.invokeTool!(toolName, { input, toolInvocationToken: undefined });
+        const text = (res?.content ?? []).map((p) => p.value ?? '').join('');
+        return JSON.parse(text) as Record<string, unknown>;
+      };
+
+      const diagOut = await invokeJson('openps_getDiagnostics', {});
+      assert.ok(typeof diagOut.filesChecked === 'number' && diagOut.filesChecked >= 1, 'Expected openps_getDiagnostics to check workspace files');
+
+      const symOut = await invokeJson('openps_listSymbols', { query: 'Get-Greeting' });
+      assert.ok(Array.isArray(symOut.symbols) && symOut.symbols.length >= 1, 'Expected openps_listSymbols to find Get-Greeting');
+
+      const inspectOut = await invokeJson('openps_inspectSymbol', { name: 'Get-ChildItem' });
+      assert.ok(Array.isArray(inspectOut.matches) && inspectOut.matches.length >= 1, 'Expected openps_inspectSymbol to resolve Get-ChildItem stub');
+
+      const modOut = await invokeJson('openps_getModuleInfo', {});
+      assert.ok(typeof modOut.count === 'number' && modOut.count >= 1, 'Expected openps_getModuleInfo to list SampleModule.psd1');
+
+      const pesterOut = await invokeJson('openps_listPesterTests', {});
+      assert.ok(typeof pesterOut.testFiles === 'number' && pesterOut.testFiles >= 1, 'Expected openps_listPesterTests to discover SampleModule.Tests.ps1');
+
+      const rtOut = await invokeJson('openps_listRuntimes', {});
+      assert.ok(Array.isArray(rtOut.runtimes), 'Expected openps_listRuntimes to return runtimes array');
+    }
+  });
+
   test('has no unresolved %key% placeholders in package.json', () => {
     const root = join(__dirname, '../..');
     const pkg = readFileSync(join(root, 'package.json'), 'utf8');

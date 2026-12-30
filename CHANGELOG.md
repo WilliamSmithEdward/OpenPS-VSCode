@@ -2,6 +2,17 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.1.0
+
+Added a zero-dependency bundled Streamable HTTP MCP server and 12 native VS Code Language Model tools for AI coding agents.
+
+- **Bundled Streamable HTTP MCP Server (`mcpServerDefinitionProviders`)**: Added an in-process loopback MCP server (`src/mcpServer.ts`) speaking MCP `2025-06-18` / `2025-03-26` / `2024-11-05` over `127.0.0.1` on an ephemeral port with a per-session 256-bit Bearer token (`timingSafeEqual`), `Host`/`Origin` DNS-rebinding guards, `MCP-Session-Id` lifecycle validation, MCP tool annotations, `DELETE /mcp` session termination, and lazy startup.
+- **12 Dual-Exposed PowerShell Tools (`languageModelTools` + MCP)**:
+  - **Read-only pure-TypeScript analysis & navigation**: `openps_getDiagnostics` (including PowerShell 5.1 through 7.5 version checks and `.psd1` manifest checks on live unsaved buffers), `openps_listSymbols`, `openps_inspectSymbol`, `openps_findReferences`, `openps_getModuleInfo`, `openps_listPesterTests`, and `openps_listRuntimes`.
+  - **Safe AST-backed `WorkspaceEdit` tools**: `openps_formatDocument`, `openps_expandAliases`, and `openps_renameSymbol` (each supporting `dryRun` and restricted to PowerShell files).
+  - **Workspace-Trust-gated execution tools**: `openps_runPesterTests` (honoring `openps.pester.command`) and `openps_runScriptAnalyzer` (discovering `PSScriptAnalyzerSettings.psd1`), with bounded concurrency, timeouts, and clean subprocess disposal.
+- **Security Boundaries**: Blocked UNC paths, required explicit modal user approval for any file path outside the open workspace, and refused script/tool execution in untrusted workspaces.
+
 ## 1.0.4
 
 Excluded bundled built-in stubs from the Launchpad and status bar index counts.

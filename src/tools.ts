@@ -38,7 +38,7 @@ async function pathExistsAsync(p: string): Promise<boolean> {
   }
 }
 
-async function findPssaSettingsFile(startPath?: string, folder?: vscode.WorkspaceFolder): Promise<string | undefined> {
+export async function findPssaSettingsFile(startPath?: string, folder?: vscode.WorkspaceFolder): Promise<string | undefined> {
   const rootPath = folder?.uri.fsPath && !isUncPath(folder.uri.fsPath) ? resolve(folder.uri.fsPath) : undefined;
   if (startPath && !isUncPath(startPath)) {
     let dir = resolve(startPath);
