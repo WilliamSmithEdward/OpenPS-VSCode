@@ -1,13 +1,13 @@
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { compileErrors } from './compile';
-import { formatPowerShell } from './format';
-import { globToRegExp } from './glob';
-import { parseHelpComment } from './helpdoc';
-import { lex } from './lexer';
-import { parse } from './parser';
-import { parseScriptAnalyzerJson } from './tools';
-import { parsePsVersion, versionErrors } from './versions';
+import { compileErrors } from './compile.js';
+import { formatPowerShell } from './format.js';
+import { globToRegExp } from './glob.js';
+import { parseHelpComment } from './helpdoc.js';
+import { lex } from './lexer.js';
+import { parse } from './parser.js';
+import { parseScriptAnalyzerJson } from './tools.js';
+import { parsePsVersion, versionErrors } from './versions.js';
 
 const RUNS = Math.max(100, Number(process.env.OPENPS_PROPERTY_RUNS ?? 200) || 200);
 
