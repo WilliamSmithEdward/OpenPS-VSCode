@@ -259,6 +259,16 @@ export class OpenPsMcpServer {
       return;
     }
 
+    const sidHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+    const isInitialize = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && (parsed as { method?: unknown }).method === 'initialize';
+    if (sidHeader && !isInitialize && !this.sessions.has(sidHeader)) {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(rpcError(null, -32001, 'Unknown or expired MCP-Session-Id')));
+      return;
+    }
+
     const ac = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) ac.abort();

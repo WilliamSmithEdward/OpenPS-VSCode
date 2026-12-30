@@ -180,6 +180,14 @@ describe('OpenPsMcpServer (Streamable HTTP)', () => {
       headers: { Authorization: `Bearer ${server.token}`, 'MCP-Session-Id': String(sid) },
     });
     expect(del.status).toBe(204);
+
+    // Requests carrying a terminated or unknown MCP-Session-Id must receive 404 per Streamable HTTP spec
+    const afterDel = await httpRequest(server.port, {
+      method: 'POST',
+      headers: { ...authHeaders, 'MCP-Session-Id': String(sid) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' }),
+    });
+    expect(afterDel.status).toBe(404);
   });
 
   it('extracts plain text from LanguageModelToolResult-like objects', () => {

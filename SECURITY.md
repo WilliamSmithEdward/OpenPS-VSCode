@@ -46,12 +46,22 @@ you trigger them. None of these commands runs in an untrusted workspace, and VS
 Code ignores restricted executable/command settings from an untrusted
 workspace's own settings file. A tool's output is parsed as untrusted input.
 
-### The debugger and webviews
+### The debugger, webviews, and bundled MCP server
 
 In trusted workspaces, the inline PowerShell debug adapter launches the
 selected PowerShell runtime directly without a shell. Debugging is disabled in
 untrusted workspaces. The Settings webview uses a random per-panel nonce CSP
 (`default-src 'none'`).
+
+The bundled Streamable HTTP MCP server (`src/mcpServer.ts`) starts lazily only
+when requested by VS Code's MCP host, binds strictly to `127.0.0.1` on an
+ephemeral port, authenticates every request with a per-session 256-bit Bearer
+token compared via `timingSafeEqual`, rejects non-loopback `Host` and `Origin`
+headers to prevent DNS rebinding, enforces `MCP-Session-Id` lifecycle, and
+caps request body size. File paths outside the open workspace require explicit
+modal user approval, UNC paths are blocked, editing tools reject non-PowerShell
+files, and `openps_runPesterTests` / `openps_runScriptAnalyzer` are refused in
+untrusted workspaces.
 
 ## How the code is checked
 

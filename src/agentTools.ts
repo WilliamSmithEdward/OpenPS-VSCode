@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
+import type { Expr } from './core/ast';
 import { expandAllAliases } from './core/actions';
 import { checkDoc, type Problem, type ProblemSeverity } from './core/checks';
 import { compileErrors } from './core/compile';
@@ -39,14 +40,27 @@ import {
   type McpToolAnnotations,
   type McpToolDefinition,
 } from './mcpServer';
+import { findPssaSettingsFile } from './tools';
 import { isIndexableUri, isUnderDir, type Workspace } from './workspace';
 
 export const OPENPS_MCP_PROVIDER_ID = 'openps.mcpServer';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_SUBPROCESS_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_CONCURRENT_EXEC = 2;
+const PS_EXT_RE = /\.(?:ps1|psm1|psd1)$/i;
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UTF8_PREAMBLE = `$ProgressPreference = 'SilentlyContinue'; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { [Console]::OutputEncoding = $OutputEncoding } catch {}; `;
+
+function collectManifestStringLiterals(expr: Expr, out: string[]): void {
+  if (expr.kind === 'LiteralExpr' && expr.litKind === 'string' && typeof expr.value === 'string') {
+    out.push(expr.value);
+  } else if (expr.kind === 'ArrayExpr') {
+    for (const el of expr.elements) collectManifestStringLiterals(el, out);
+  } else if (expr.kind === 'ParenExpr' && expr.expr) {
+    collectManifestStringLiterals(expr.expr, out);
+  }
+}
 
 interface McpHttpServerDefinitionCtor {
   new (
@@ -175,6 +189,18 @@ function computeFileProblems(
                 message: `Invalid module GUID '${entry.value.value}'. Expected standard UUID format.`,
               });
             }
+          } else if (k === 'functionstoexport' || k === 'cmdletstoexport' || k === 'variablestoexport' || k === 'aliasestoexport') {
+            const lits: string[] = [];
+            collectManifestStringLiterals(entry.value, lits);
+            if (lits.includes('*')) {
+              problems.push({
+                code: k === 'functionstoexport' ? 'manifest-wildcard-export' : 'manifest-wildcard-empty',
+                severity: 'information',
+                start: entry.value.start,
+                end: entry.value.end,
+                message: `Wildcard ${entry.key} = '*' slows module discovery. List exported items explicitly or use @().`,
+              });
+            }
           }
         }
       }
@@ -236,7 +262,52 @@ function cancellationTokenFromAbortSignal(signal: AbortSignal): {
   };
 }
 
+interface ExecPool {
+  activeProcs: Set<ChildProcess>;
+  withSlot<T>(fn: () => Promise<T>): Promise<T>;
+  dispose(): void;
+}
+
+function createExecPool(): ExecPool {
+  const activeProcs = new Set<ChildProcess>();
+  const queue: Array<() => void> = [];
+  let active = 0;
+  let disposed = false;
+
+  return {
+    activeProcs,
+    async withSlot<T>(fn: () => Promise<T>): Promise<T> {
+      if (disposed) return fn();
+      if (active >= MAX_CONCURRENT_EXEC) {
+        await new Promise<void>((res) => queue.push(res));
+        if (disposed) return fn();
+      } else {
+        active++;
+      }
+      try {
+        return await fn();
+      } finally {
+        if (disposed) {
+          active = Math.max(0, active - 1);
+        } else {
+          const next = queue.shift();
+          if (next) next();
+          else active--;
+        }
+      }
+    },
+    dispose(): void {
+      disposed = true;
+      const waiters = queue.splice(0);
+      for (const wake of waiters) wake();
+      for (const proc of activeProcs) killProcessTree(proc);
+      activeProcs.clear();
+    },
+  };
+}
+
 async function runPowerShellCommand(
+  pool: ExecPool,
   executable: string,
   psScript: string,
   cwd: string,
@@ -244,7 +315,7 @@ async function runPowerShellCommand(
   token: vscode.CancellationToken,
 ): Promise<{ stdout: string; stderr: string; code: number | null; timedOut: boolean; overflowed: boolean }> {
   const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-  return new Promise((resolveOut) => {
+  return pool.withSlot(() => new Promise((resolveOut) => {
     if (token.isCancellationRequested) {
       resolveOut({ stdout: '', stderr: 'Cancelled', code: -1, timedOut: false, overflowed: false });
       return;
@@ -269,6 +340,7 @@ async function runPowerShellCommand(
       resolveOut({ stdout: '', stderr: String(err), code: -1, timedOut: false, overflowed: false });
       return;
     }
+    pool.activeProcs.add(proc);
     const cancelSub = token.onCancellationRequested(() => killProcessTree(proc));
     const timer = setTimeout(() => {
       timedOut = true;
@@ -282,6 +354,7 @@ async function runPowerShellCommand(
       clearTimeout(timer);
       clearGrace?.();
       cancelSub.dispose();
+      pool.activeProcs.delete(proc);
       if (!overflowed) stdout += outDec.end();
       stderr += errDec.end();
       resolveOut({ stdout: overflowed ? '' : stdout, stderr, code, timedOut, overflowed });
@@ -304,10 +377,10 @@ async function runPowerShellCommand(
     });
     proc.on('close', (code) => finish(code));
     proc.on('error', () => finish(-1));
-  });
+  }));
 }
 
-function buildToolSpecs(workspace: Workspace): ToolSpec[] {
+function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
   return [
     {
       name: 'openps_getDiagnostics',
@@ -695,6 +768,9 @@ function buildToolSpecs(workspace: Workspace): ToolSpec[] {
         const resolved = await resolveFilePath(args.filePath);
         if (!resolved.ok) return { error: resolved.error };
         const td = await vscode.workspace.openTextDocument(vscode.Uri.file(resolved.fsPath));
+        if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
+          return { error: `Refused to format non-PowerShell file: ${resolved.fsPath}` };
+        }
         const open = workspace.doc(td);
         if (open.doc.errors.length > 0) {
           return { error: 'Refused to format: file contains syntax errors.', syntaxErrors: open.doc.errors.length };
@@ -740,6 +816,9 @@ function buildToolSpecs(workspace: Workspace): ToolSpec[] {
         const resolved = await resolveFilePath(args.filePath);
         if (!resolved.ok) return { error: resolved.error };
         const td = await vscode.workspace.openTextDocument(vscode.Uri.file(resolved.fsPath));
+        if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
+          return { error: `Refused to expand aliases in non-PowerShell file: ${resolved.fsPath}` };
+        }
         const open = workspace.doc(td);
         const edits = expandAllAliases(open.doc, workspace.index);
         if (edits.length === 0) {
@@ -785,6 +864,9 @@ function buildToolSpecs(workspace: Workspace): ToolSpec[] {
           return { error: 'Required parameters: filePath, line (1-based), column (1-based), newName.' };
         }
         const td = await vscode.workspace.openTextDocument(vscode.Uri.file(resolved.fsPath));
+        if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
+          return { error: `Refused to rename symbol in non-PowerShell file: ${resolved.fsPath}` };
+        }
         const pos = new vscode.Position(Math.max(0, Math.floor(args.line) - 1), Math.max(0, Math.floor(args.column) - 1));
         const we = await vscode.commands.executeCommand<vscode.WorkspaceEdit | undefined>(
           'vscode.executeDocumentRenameProvider',
@@ -844,12 +926,16 @@ function buildToolSpecs(workspace: Workspace): ToolSpec[] {
         const xmlPath = join(tmpDir, 'results.xml');
         try {
           const filterName = typeof args.testName === 'string' && args.testName.trim() ? args.testName.trim() : undefined;
+          const customPesterCmd = readStringSetting(vscode.workspace.getConfiguration('openps', folder?.uri), 'pester.command');
           const safeTarget = escapePsSingle(targetPath);
           const safeXml = escapePsSingle(xmlPath);
           const filterExpr = filterName ? `$cfg.Filter.FullName = @('*${escapePsSingle(filterName)}*'); ` : '';
-          const script = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; if (-not (Get-Module -ListAvailable -Name Pester)) { exit 42 }; Import-Module Pester -ErrorAction Stop; $p = Get-Module Pester | Sort-Object Version -Descending | Select-Object -First 1; if ($p.Version.Major -ge 5) { $cfg = New-PesterConfiguration; $cfg.Run.Path = @('${safeTarget}'); $cfg.Run.PassThru = $false; $cfg.Output.Verbosity = 'None'; $cfg.TestResult.Enabled = $true; $cfg.TestResult.OutputPath = '${safeXml}'; $cfg.TestResult.OutputFormat = 'NUnitXml'; ${filterExpr}Invoke-Pester -Configuration $cfg | Out-Null } else { Invoke-Pester -Script '${safeTarget}' -OutputFile '${safeXml}' -OutputFormat NUnitXml -Show None${filterName ? ` -TestName '${escapePsSingle(filterName)}'` : ''} | Out-Null } } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+          const invokePesterBody = customPesterCmd
+            ? `& '${escapePsSingle(customPesterCmd)}' -Path '${safeTarget}' -OutputFile '${safeXml}' -OutputFormat NUnitXml | Out-Null`
+            : `if (-not (Get-Module -ListAvailable -Name Pester)) { exit 42 }; Import-Module Pester -ErrorAction Stop; $p = Get-Module Pester | Sort-Object Version -Descending | Select-Object -First 1; if ($p.Version.Major -ge 5) { $cfg = New-PesterConfiguration; $cfg.Run.Path = @('${safeTarget}'); $cfg.Run.PassThru = $false; $cfg.Output.Verbosity = 'None'; $cfg.TestResult.Enabled = $true; $cfg.TestResult.OutputPath = '${safeXml}'; $cfg.TestResult.OutputFormat = 'NUnitXml'; ${filterExpr}Invoke-Pester -Configuration $cfg | Out-Null } else { Invoke-Pester -Script '${safeTarget}' -OutputFile '${safeXml}' -OutputFormat NUnitXml -Show None${filterName ? ` -TestName '${escapePsSingle(filterName)}'` : ''} | Out-Null }`;
+          const script = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; ${invokePesterBody} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
           const cwd = folder?.uri.fsPath ?? dirname(targetPath);
-          const res = await runPowerShellCommand(rt.executable, script, cwd, timeoutMs, token);
+          const res = await runPowerShellCommand(execPool, rt.executable, script, cwd, timeoutMs, token);
           if (res.code === 42) return { error: 'Pester module is not installed in the selected PowerShell runtime.' };
           if (res.timedOut) return { error: `Pester timed out after ${timeoutMs / 1000}s.` };
           let xml = '';
@@ -913,15 +999,18 @@ function buildToolSpecs(workspace: Workspace): ToolSpec[] {
 
         const timeoutMs = Math.max(5, Math.min(120, typeof args.timeoutSeconds === 'number' ? Math.floor(args.timeoutSeconds) : 30)) * 1000;
         const customCmd = readStringSetting(vscode.workspace.getConfiguration('openps', folder?.uri), 'scriptAnalyzer.command');
+        const isFileTarget = PS_EXT_RE.test(targetPath);
+        const settingsFile = await findPssaSettingsFile(isFileTarget ? dirname(targetPath) : targetPath, folder);
+        const settingsArg = settingsFile ? ` -Settings '${escapePsSingle(settingsFile)}'` : '';
         const escaped = escapePsSingle(targetPath);
         const safePathExpr = `([System.Management.Automation.WildcardPattern]::Escape('${escaped}'))`;
         const invokeStmt = customCmd
-          ? `& '${escapePsSingle(customCmd)}' -Path ${safePathExpr} -Recurse`
-          : `if (-not (Get-Command Invoke-ScriptAnalyzer -ErrorAction SilentlyContinue)) { exit 42 }; Invoke-ScriptAnalyzer -Path ${safePathExpr} -Recurse`;
+          ? `& '${escapePsSingle(customCmd)}' -Path ${safePathExpr} -Recurse${settingsArg}`
+          : `if (-not (Get-Command Invoke-ScriptAnalyzer -ErrorAction SilentlyContinue)) { exit 42 }; Invoke-ScriptAnalyzer -Path ${safePathExpr} -Recurse${settingsArg}`;
         const writeJson = `$__w = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $OutputEncoding); $__w.Write([string]$__json); $__w.Flush()`;
         const script = `${UTF8_PREAMBLE}try { $ErrorActionPreference = 'Stop'; $__res = @(${invokeStmt}); $__json = if ($__res.Count -eq 0) { '[]' } else { ($__res | ConvertTo-Json -Depth 5 -Compress) }; ${writeJson} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
         const cwd = folder?.uri.fsPath ?? dirname(targetPath);
-        const res = await runPowerShellCommand(rt.executable, script, cwd, timeoutMs, token);
+        const res = await runPowerShellCommand(execPool, rt.executable, script, cwd, timeoutMs, token);
         if (res.code === 42) {
           return { error: 'PSScriptAnalyzer is not installed. Install it with: Install-Module PSScriptAnalyzer -Scope CurrentUser' };
         }
@@ -957,8 +1046,9 @@ export function registerAgentTools(
   log: vscode.LogOutputChannel,
   version: string,
 ): AgentToolsController {
-  const disposables: vscode.Disposable[] = [];
-  const specs = buildToolSpecs(workspace);
+  const execPool = createExecPool();
+  const disposables: vscode.Disposable[] = [new vscode.Disposable(() => execPool.dispose())];
+  const specs = buildToolSpecs(workspace, execPool);
   const runtime = vscode as unknown as VscodeLmRuntime;
 
   const makeLmResult = (payload: unknown): unknown => {
