@@ -1,4 +1,5 @@
 {
+  "+{0} built-in stubs, {1} symbols": "+{0} built-in stubs, {1} symbols",
   "1 reference": "1 reference",
   "1 subclass": "1 subclass",
   "Active": "Active",
@@ -189,5 +190,6 @@
   "{0} installed": "{0} installed",
   "{0} references": "{0} references",
   "{0} subclasses": "{0} subclasses",
+  "{0} workspace files, {1} symbols (+{2} built-in stubs, {3} symbols)": "{0} workspace files, {1} symbols (+{2} built-in stubs, {3} symbols)",
   "{0}+ references": "{0}+ references"
 }

@@ -665,9 +665,13 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         ? `PS ${activeRuntime.version} (${activeRuntime.isPreview ? 'Preview' : activeRuntime.edition}${activeRuntime.arch ? `, ${activeRuntime.arch}` : ''})`
         : activeRuntime.label
       : vscode.l10n.t('PowerShell not found');
+    const counts = workspace.workspaceCounts();
     const indexed = workspace.indexing
       ? vscode.l10n.t('Indexing workspace...')
-      : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount);
+      : vscode.l10n.t('{0} files, {1} symbols', counts.files, counts.symbols);
+    const stubNote = !workspace.indexing && counts.stubFiles > 0
+      ? ` (${vscode.l10n.t('+{0} built-in stubs, {1} symbols', counts.stubFiles, counts.stubSymbols)})`
+      : '';
 
     let effectiveVerLabel = targetVer ? `Target PS ${targetVer}` : vscode.l10n.t('Target PS Auto');
     let effectiveVerDetail = targetVer ? vscode.l10n.t('Compatibility check target') : vscode.l10n.t('Inferred from #Requires / .psd1');
@@ -702,7 +706,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       `**OpenPS**: ${activeRuntime?.label ?? shortLabel}\n\n`
       + (activeRuntime ? `\`${activeRuntime.executable}\`\n\n` : '')
       + (compatWarning ? `$(warning) ${compatWarning}\n\n` : '')
-      + `${indexed}${installedLine}\n\n`
+      + `${indexed}${stubNote}${installedLine}\n\n`
       + `_${vscode.l10n.t('Click to select PowerShell version')}_`,
     );
     statusBar.show();
@@ -719,6 +723,9 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     targetStatusItem.command = { title: vscode.l10n.t('Change Target'), command: 'openps.selectTargetVersion' };
 
     indexStatusItem.text = indexed;
+    indexStatusItem.detail = !workspace.indexing && counts.stubFiles > 0
+      ? vscode.l10n.t('+{0} built-in stubs, {1} symbols', counts.stubFiles, counts.stubSymbols)
+      : undefined;
     indexStatusItem.busy = workspace.indexing;
     indexStatusItem.command = { title: vscode.l10n.t('Reindex'), command: 'openps.reindex' };
 
@@ -768,6 +775,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     },
     getChildren(row) {
       if (!row) {
+        const counts = workspace.workspaceCounts();
         const statusRows: Row[] = [
           {
             status: activeRuntime ? activeRuntime.label : vscode.l10n.t('PowerShell not found'),
@@ -783,7 +791,10 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
             status: vscode.l10n.t('Index'),
             detail: workspace.indexing
               ? vscode.l10n.t('Indexing...')
-              : vscode.l10n.t('{0} files, {1} symbols', workspace.index.files.size, workspace.index.symbolCount),
+              : vscode.l10n.t('{0} files, {1} symbols', counts.files, counts.symbols),
+            tooltip: !workspace.indexing && counts.stubFiles > 0
+              ? vscode.l10n.t('{0} workspace files, {1} symbols (+{2} built-in stubs, {3} symbols)', counts.files, counts.symbols, counts.stubFiles, counts.stubSymbols)
+              : undefined,
             icon: 'database',
           },
         ];
