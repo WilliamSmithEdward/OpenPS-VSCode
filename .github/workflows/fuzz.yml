@@ -3,7 +3,7 @@ name: Fuzz
 # Property-based fuzzing, with fast-check, of the readers that take text and
 # bytes OpenPS does not control: the PowerShell lexer, parser, formatter,
 # compile and version checkers, comment-based help parser, glob matcher, and
-# PSScriptAnalyzer JSON output parser (src/core/parsers.properties.test.ts).
+# PSScriptAnalyzer JSON output parser (src/core/parsers.properties.test.mts).
 # The unit tests run those properties on every change; this runs them at twenty
 # thousand when the engine changes and two hundred thousand daily. A failure
 # prints the smallest input that breaks the property, which becomes an example
@@ -50,4 +50,4 @@ jobs:
       - name: Run the parser properties
         env:
           OPENPS_PROPERTY_RUNS: ${{ github.event_name == 'schedule' && '200000' || '20000' }}
-        run: npx vitest run src/core/parsers.properties.test.ts
+        run: npx vitest run src/core/parsers.properties.test.mts
