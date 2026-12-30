@@ -148,6 +148,7 @@ export class Workspace implements vscode.Disposable {
   private excludePatterns: string[] = [];
   private excludeCompiled: CompiledExcludes = { rel: [], abs: [] };
   private stubsLoaded = false;
+  private stubSymbolCount = 0;
   private disposed = false;
   private readonly disposables: vscode.Disposable[] = [];
   private readyResolve!: () => void;
@@ -457,6 +458,16 @@ export class Workspace implements vscode.Disposable {
     return this.stubs.has(uri);
   }
 
+  /** Counts of indexed user/workspace files and symbols, excluding bundled built-in stubs. */
+  workspaceCounts(): { files: number; symbols: number; stubFiles: number; stubSymbols: number } {
+    return {
+      files: Math.max(0, this.index.files.size - this.stubs.size),
+      symbols: Math.max(0, this.index.symbolCount - this.stubSymbolCount),
+      stubFiles: this.stubs.size,
+      stubSymbols: this.stubSymbolCount,
+    };
+  }
+
   /** Synchronously reparses any edited open documents so providers never observe stale text. */
   flush(): void {
     if (this.disposed || this.staleUris.size === 0) return;
@@ -748,7 +759,10 @@ export class Workspace implements vscode.Disposable {
           if (this.disposed || bytes.byteLength > STUB_MAX_BYTES) return;
           const text = Buffer.from(bytes).toString('utf8');
           const parsed = openDoc(key, text, true);
+          const prevStub = this.index.files.get(key);
+          if (prevStub) this.stubSymbolCount = Math.max(0, this.stubSymbolCount - prevStub.symbols.length);
           this.stubs.add(key);
+          this.stubSymbolCount += parsed.info.symbols.length;
           this.index.set(parsed.info);
         } catch (err) {
           if (!this.disposed) this.log.warn(`Failed to load stub ${name}: ${String(err)}`);
@@ -924,6 +938,7 @@ export class Workspace implements vscode.Disposable {
     for (const wake of waiters) wake();
     for (const d of this.disposables) d.dispose();
     this.stubs.clear();
+    this.stubSymbolCount = 0;
     this.openDocsMap.clear();
     this.diskDocCache.clear();
     this.inFlightReads.clear();

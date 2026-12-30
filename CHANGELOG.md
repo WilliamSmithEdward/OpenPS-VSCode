@@ -2,6 +2,12 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.0.4
+
+Excluded bundled built-in stubs from the Launchpad and status bar index counts.
+
+- **Accurate Workspace Index Counts**: Updated `Workspace.workspaceCounts()` and the Launchpad **Index** row, status bar tooltip, and Language Status item to display only user/workspace files and symbols (`0 files, 0 symbols` when no folder or scripts are open), noting the 10 bundled built-in stub files separately in the tooltip and status detail.
+
 ## 1.0.3
 
 Fixed stale and duplicate diagnostics during unsaved editor edits (such as Copilot Edits) and external disk writes.
