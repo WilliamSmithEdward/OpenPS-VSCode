@@ -18,6 +18,7 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const HEADERS_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_SESSIONS = 128;
+const MAX_CONCURRENT_REQUESTS = 32;
 
 export interface McpToolAnnotations {
   title?: string;
@@ -122,7 +123,8 @@ export class OpenPsMcpServer {
   }>;
   private readonly version: string;
   private readonly log?: (line: string) => void;
-  private readonly sessions = new Set<string>();
+  private readonly sessions = new Map<string, string>();
+  private inFlight = 0;
   private disposed = false;
 
   private constructor(server: http.Server, port: number, token: string, options: OpenPsMcpServerOptions) {
@@ -241,54 +243,93 @@ export class OpenPsMcpServer {
       return;
     }
 
-    const bodyRes = await this.readBody(req);
-    if (!bodyRes.ok) {
-      res.statusCode = bodyRes.status;
+    const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].toLowerCase() : '';
+    if (!contentType.includes('application/json')) {
+      res.statusCode = 415;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(rpcError(null, bodyRes.code, bodyRes.message)));
+      res.end(JSON.stringify(rpcError(null, -32600, 'Unsupported Media Type: expected application/json')));
       return;
     }
 
-    let parsed: unknown;
+    const contentLengthHeader = req.headers['content-length'];
+    const declaredLength = typeof contentLengthHeader === 'string' ? Number(contentLengthHeader) : NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+      res.statusCode = 413;
+      res.setHeader('Connection', 'close');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(rpcError(null, -32600, 'Payload too large')));
+      return;
+    }
+
+    if (this.inFlight >= MAX_CONCURRENT_REQUESTS) {
+      res.statusCode = 429;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(rpcError(null, -32000, 'Too many concurrent requests')));
+      return;
+    }
+
+    this.inFlight++;
     try {
-      parsed = JSON.parse(bodyRes.text);
-    } catch {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(rpcError(null, -32700, 'Parse error')));
-      return;
-    }
-
-    const sidHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-    const isInitialize = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      && (parsed as { method?: unknown }).method === 'initialize';
-    if (sidHeader && !isInitialize && !this.sessions.has(sidHeader)) {
-      res.statusCode = 404;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(rpcError(null, -32001, 'Unknown or expired MCP-Session-Id')));
-      return;
-    }
-
-    const ac = new AbortController();
-    const onClose = () => {
-      if (!res.writableEnded) ac.abort();
-    };
-    res.once('close', onClose);
-    try {
-      const out = await this.handleMessage(parsed as JsonRpcRequest, ac.signal);
-      if (out.sessionId) {
-        res.setHeader('MCP-Session-Id', out.sessionId);
-      }
-      if (!out.response) {
-        res.statusCode = 202;
-        res.end();
+      const bodyRes = await this.readBody(req);
+      if (!bodyRes.ok) {
+        res.statusCode = bodyRes.status;
+        if (bodyRes.status === 413) res.setHeader('Connection', 'close');
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(rpcError(null, bodyRes.code, bodyRes.message)));
         return;
       }
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(out.response));
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyRes.text);
+      } catch {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(rpcError(null, -32700, 'Parse error')));
+        return;
+      }
+
+      const sidHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      const isInitialize = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && (parsed as { method?: unknown }).method === 'initialize';
+      if (sidHeader && !isInitialize && !this.sessions.has(sidHeader)) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(rpcError(null, -32001, 'Unknown or expired MCP-Session-Id')));
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      req.once('close', onClose);
+      res.once('close', onClose);
+      try {
+        const out = await this.handleMessage(parsed as JsonRpcRequest, ac.signal);
+        const negotiatedVersion = out.protocolVersion
+          ?? (sidHeader ? this.sessions.get(sidHeader) : undefined)
+          ?? (typeof req.headers['mcp-protocol-version'] === 'string' && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(req.headers['mcp-protocol-version'])
+            ? req.headers['mcp-protocol-version']
+            : DEFAULT_PROTOCOL_VERSION);
+        res.setHeader('MCP-Protocol-Version', negotiatedVersion);
+        if (out.sessionId) {
+          res.setHeader('MCP-Session-Id', out.sessionId);
+        }
+        if (!out.response) {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(out.response));
+      } finally {
+        req.removeListener('close', onClose);
+        res.removeListener('close', onClose);
+      }
     } finally {
-      res.removeListener('close', onClose);
+      this.inFlight = Math.max(0, this.inFlight - 1);
     }
   }
 
@@ -322,12 +363,17 @@ export class OpenPsMcpServer {
   private async handleMessage(
     msg: JsonRpcRequest,
     signal: AbortSignal,
-  ): Promise<{ response?: JsonRpcResponse; sessionId?: string }> {
+  ): Promise<{ response?: JsonRpcResponse; sessionId?: string; protocolVersion?: string }> {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { response: rpcError(null, -32600, 'Invalid Request') };
     }
+    const rec = msg as Record<string, unknown>;
     const hasId = msg.id !== undefined;
     const id = hasId ? (msg.id ?? null) : null;
+    // Client JSON-RPC responses (no method, has result or error) get 202 Accepted per Streamable HTTP spec.
+    if (msg.jsonrpc === '2.0' && msg.method === undefined && ('result' in rec || 'error' in rec)) {
+      return {};
+    }
     if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return hasId ? { response: rpcError(id, -32600, 'Invalid Request') } : {};
     }
@@ -347,12 +393,13 @@ export class OpenPsMcpServer {
           : DEFAULT_PROTOCOL_VERSION;
         const sessionId = randomBytes(16).toString('hex');
         if (this.sessions.size >= MAX_SESSIONS) {
-          const oldest = this.sessions.values().next().value;
+          const oldest = this.sessions.keys().next().value;
           if (oldest !== undefined) this.sessions.delete(oldest);
         }
-        this.sessions.add(sessionId);
+        this.sessions.set(sessionId, protocolVersion);
         return {
           sessionId,
+          protocolVersion,
           response: {
             jsonrpc: '2.0',
             id,

@@ -2,7 +2,7 @@
   "name": "openps",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -46,6 +46,7 @@
   "main": "./out/extension.js",
   "l10n": "./l10n",
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:powershell",
     "workspaceContains:**/*.ps1",
     "workspaceContains:**/*.psm1",
@@ -59,7 +60,8 @@
       "restrictedConfigurations": [
         "openps.powershell.executable",
         "openps.pester.command",
-        "openps.scriptAnalyzer.command"
+        "openps.scriptAnalyzer.command",
+        "openps.mcp.enable"
       ]
     }
   },
@@ -1038,6 +1040,14 @@
             ],
             "default": "Detailed",
             "description": "%configuration.Testing.pester.verbosity.description%"
+          },
+          "openps.mcp.enable": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": true,
+            "description": "%configuration.Testing.mcp.enable.description%"
           }
         }
       }

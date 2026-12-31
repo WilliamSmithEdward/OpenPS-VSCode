@@ -91,5 +91,6 @@
   "configuration.CodeLensandInlayHints.todo.keywords.description": "Keywords highlighted inside PowerShell comments.",
   "configuration.Testing.title": "Testing",
   "configuration.Testing.pester.command.description": "Optional custom command for executing Pester tests.",
-  "configuration.Testing.pester.verbosity.description": "Output verbosity passed to Invoke-Pester."
+  "configuration.Testing.pester.verbosity.description": "Output verbosity passed to Invoke-Pester.",
+  "configuration.Testing.mcp.enable.description": "Expose OpenPS PowerShell tools through the bundled loopback MCP server."
 }

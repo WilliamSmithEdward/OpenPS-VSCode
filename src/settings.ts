@@ -270,6 +270,13 @@ export const SECTIONS: Section[] = [
           { value: 'Diagnostic', label: 'Diagnostic' },
         ],
       },
+      {
+        key: 'mcp.enable',
+        label: 'Bundled MCP Server',
+        description: 'Expose OpenPS PowerShell tools through the bundled loopback MCP server.',
+        type: 'boolean',
+        defaultValue: true,
+      },
     ],
   },
 ];
