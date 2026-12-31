@@ -6,7 +6,8 @@ All notable changes to OpenPS are documented in this file.
 
 Enabled `onStartupFinished` activation so the bundled OpenPS MCP server and status bar runtime switcher are available immediately on VS Code launch.
 
-- **MCP Server Discovery on Startup**: Added `onStartupFinished` to `activationEvents` and wired `onDidChangeMcpServerDefinitions` on the `openps.mcpServer` provider so **OpenPS PowerShell Tools** appears automatically in VS Code's Agent Customizations / MCP Servers list even before opening a `.ps1` file (the loopback HTTP server still starts lazily on first discovery).
+- **MCP Server Discovery on Startup**: Added `onStartupFinished` to `activationEvents`, wired `onDidChangeMcpServerDefinitions` and live-endpoint refresh in `resolveMcpServerDefinition` (for restarts and cached definitions), and added the restricted `openps.mcp.enable` setting so **OpenPS PowerShell Tools** appears automatically in VS Code's Agent Customizations / MCP Servers list.
+- **MCP Transport & Edit Hardening**: Added `415` enforcement on non-JSON `POST`, `413` `Content-Length` + stream limits with `Connection: close`, `429` concurrent-request caps, `MCP-Protocol-Version` header echo, `202` on client JSON-RPC responses, `realpath` symlink containment checks, and concurrent-edit version guards before `WorkspaceEdit` writes.
 - **Status Bar on Startup**: The bottom-left PowerShell runtime switcher now appears immediately after VS Code finishes starting up without needing to open the sidebar first.
 
 ## 1.1.0

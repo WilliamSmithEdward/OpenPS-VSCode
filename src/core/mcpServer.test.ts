@@ -101,10 +101,17 @@ describe('OpenPsMcpServer (Streamable HTTP)', () => {
     const notFound = await httpRequest(server.port, {
       method: 'POST',
       path: '/other',
-      headers: { Authorization: `Bearer ${server.token}` },
+      headers: { Authorization: `Bearer ${server.token}`, 'Content-Type': 'application/json' },
       body: '{}',
     });
     expect(notFound.status).toBe(404);
+
+    const unsupportedType = await httpRequest(server.port, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${server.token}`, 'Content-Type': 'text/plain' },
+      body: '{}',
+    });
+    expect(unsupportedType.status).toBe(415);
   });
 
   it('handles initialize, notifications, ping, tools/list, tools/call, errors, and DELETE', async () => {
@@ -120,11 +127,19 @@ describe('OpenPsMcpServer (Streamable HTTP)', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
     });
     expect(init.status).toBe(200);
+    expect(init.headers['mcp-protocol-version']).toBe('2025-06-18');
     const sid = init.headers['mcp-session-id'];
     expect(typeof sid).toBe('string');
     const initJson = JSON.parse(init.body) as { result: { protocolVersion: string; serverInfo: { name: string; version: string } } };
     expect(initJson.result.protocolVersion).toBe('2025-06-18');
     expect(initJson.result.serverInfo).toEqual({ name: 'openps', version: '1.0.4' });
+
+    const clientResp = await httpRequest(server.port, {
+      method: 'POST',
+      headers: { ...authHeaders, 'MCP-Session-Id': String(sid) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, result: {} }),
+    });
+    expect(clientResp.status).toBe(202);
 
     const notif = await httpRequest(server.port, {
       method: 'POST',

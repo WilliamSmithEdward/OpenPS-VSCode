@@ -6,7 +6,7 @@
  *    + `vscode.McpHttpServerDefinition`, feature-detected for VS Code 1.101.0+).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -104,9 +104,31 @@ interface ToolSpec {
   run(args: Record<string, unknown>, token: vscode.CancellationToken): Promise<unknown>;
 }
 
-function isInWorkspace(fsPath: string): boolean {
+async function isInWorkspaceReal(fsPath: string): Promise<boolean> {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  return folders.some((f) => f.uri.scheme === 'file' && isUnderDir(fsPath, f.uri.fsPath));
+  if (folders.length === 0) return false;
+  let realTarget = fsPath;
+  try {
+    realTarget = await realpath(fsPath);
+  } catch {
+    // File may not exist yet; check its parent directory for symlink escapes
+    try {
+      realTarget = join(await realpath(dirname(fsPath)), basename(fsPath));
+    } catch {
+      realTarget = fsPath;
+    }
+  }
+  for (const f of folders) {
+    if (f.uri.scheme !== 'file') continue;
+    let realRoot = f.uri.fsPath;
+    try {
+      realRoot = await realpath(f.uri.fsPath);
+    } catch { /* fall back to raw folder path */ }
+    if (isUnderDir(fsPath, f.uri.fsPath) && isUnderDir(realTarget, realRoot)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function resolveFilePath(raw: unknown): Promise<{ ok: true; fsPath: string } | { ok: false; error: string }> {
@@ -119,7 +141,7 @@ async function resolveFilePath(raw: unknown): Promise<{ ok: true; fsPath: string
   if (isUncPath(full)) {
     return { ok: false, error: 'UNC network paths are blocked for security.' };
   }
-  if (!isInWorkspace(full)) {
+  if (!(await isInWorkspaceReal(full))) {
     const allowBtn = vscode.l10n.t('Allow');
     const choice = await vscode.window.showWarningMessage(
       vscode.l10n.t('An AI agent requested access to a file outside the current workspace: {0}', full),
@@ -772,6 +794,7 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
           return { error: `Refused to format non-PowerShell file: ${resolved.fsPath}` };
         }
+        const startVersion = td.version;
         const open = workspace.doc(td);
         if (open.doc.errors.length > 0) {
           return { error: 'Refused to format: file contains syntax errors.', syntaxErrors: open.doc.errors.length };
@@ -790,6 +813,9 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         const edits = rewriteEdits(original, formatted);
         if (args.dryRun === true) {
           return { file: resolved.fsPath, changed: edits.length > 0, dryRun: true, edits: edits.length };
+        }
+        if (td.version !== startVersion) {
+          return { error: 'Document changed concurrently before edits could be applied; retry.' };
         }
         const we = new vscode.WorkspaceEdit();
         for (const e of edits) {
@@ -820,6 +846,7 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
           return { error: `Refused to expand aliases in non-PowerShell file: ${resolved.fsPath}` };
         }
+        const startVersion = td.version;
         const open = workspace.doc(td);
         const edits = expandAllAliases(open.doc, workspace.index);
         if (edits.length === 0) {
@@ -832,6 +859,9 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         }));
         if (args.dryRun === true) {
           return { file: resolved.fsPath, changed: true, dryRun: true, count: summary.length, replacements: summary };
+        }
+        if (td.version !== startVersion) {
+          return { error: 'Document changed concurrently before edits could be applied; retry.' };
         }
         const we = new vscode.WorkspaceEdit();
         for (const e of edits) {
@@ -868,6 +898,7 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         if (!PS_EXT_RE.test(resolved.fsPath) && td.languageId !== 'powershell') {
           return { error: `Refused to rename symbol in non-PowerShell file: ${resolved.fsPath}` };
         }
+        const startVersion = td.version;
         const pos = new vscode.Position(Math.max(0, Math.floor(args.line) - 1), Math.max(0, Math.floor(args.column) - 1));
         const we = await vscode.commands.executeCommand<vscode.WorkspaceEdit | undefined>(
           'vscode.executeDocumentRenameProvider',
@@ -886,6 +917,9 @@ function buildToolSpecs(workspace: Workspace, execPool: ExecPool): ToolSpec[] {
         const totalEdits = files.reduce((sum, f) => sum + f.edits, 0);
         if (args.dryRun === true) {
           return { renamed: false, dryRun: true, files, totalEdits };
+        }
+        if (td.version !== startVersion) {
+          return { error: 'Document changed concurrently before rename could be applied; retry.' };
         }
         const applied = await vscode.workspace.applyEdit(we);
         return { renamed: applied, files, totalEdits };
@@ -1134,28 +1168,46 @@ export function registerAgentTools(
       return serverPromise;
     };
 
+    const isMcpEnabled = (): boolean =>
+      vscode.workspace.getConfiguration('openps').get<boolean>('mcp.enable', true);
+
+    const buildServerDef = (server: OpenPsMcpServer): unknown =>
+      new McpHttpServerDefinition!(
+        vscode.l10n.t('OpenPS PowerShell Tools'),
+        vscode.Uri.parse(server.url),
+        { Authorization: `Bearer ${server.token}` },
+        version,
+      );
+
     const didChangeEmitter = new vscode.EventEmitter<void>();
     const providerDisp = registerMcp.call(runtime.lm, OPENPS_MCP_PROVIDER_ID, {
       onDidChangeMcpServerDefinitions: didChangeEmitter.event,
       async provideMcpServerDefinitions(): Promise<unknown[]> {
-        if (disposed) return [];
+        if (disposed || !isMcpEnabled()) return [];
         const server = await ensureServer();
-        return [
-          new McpHttpServerDefinition!(
-            vscode.l10n.t('OpenPS PowerShell Tools'),
-            vscode.Uri.parse(server.url),
-            { Authorization: `Bearer ${server.token}` },
-            version,
-          ),
-        ];
+        return [buildServerDef(server)];
       },
-      resolveMcpServerDefinition(server: unknown): unknown {
-        return server;
+      async resolveMcpServerDefinition(): Promise<unknown> {
+        if (disposed || !isMcpEnabled()) return undefined;
+        // Refresh cached definitions after restarts/cache loads so they always point at the live port and Bearer token
+        const server = await ensureServer();
+        return buildServerDef(server);
       },
+    });
+
+    const cfgDisp = vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration('openps.mcp.enable')) return;
+      if (!isMcpEnabled() && liveServer) {
+        liveServer.dispose();
+        liveServer = undefined;
+        serverPromise = undefined;
+      }
+      didChangeEmitter.fire();
     });
 
     disposables.push(
       didChangeEmitter,
+      cfgDisp,
       new vscode.Disposable(() => {
         disposed = true;
         providerDisp.dispose();
