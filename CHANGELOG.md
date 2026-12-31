@@ -2,6 +2,13 @@
 
 All notable changes to OpenPS are documented in this file.
 
+## 1.1.1
+
+Enabled `onStartupFinished` activation so the bundled OpenPS MCP server and status bar runtime switcher are available immediately on VS Code launch.
+
+- **MCP Server Discovery on Startup**: Added `onStartupFinished` to `activationEvents` and wired `onDidChangeMcpServerDefinitions` on the `openps.mcpServer` provider so **OpenPS PowerShell Tools** appears automatically in VS Code's Agent Customizations / MCP Servers list even before opening a `.ps1` file (the loopback HTTP server still starts lazily on first discovery).
+- **Status Bar on Startup**: The bottom-left PowerShell runtime switcher now appears immediately after VS Code finishes starting up without needing to open the sidebar first.
+
 ## 1.1.0
 
 Added a zero-dependency bundled Streamable HTTP MCP server and 12 native VS Code Language Model tools for AI coding agents.

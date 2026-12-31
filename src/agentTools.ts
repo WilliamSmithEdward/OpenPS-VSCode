@@ -72,6 +72,7 @@ interface McpHttpServerDefinitionCtor {
 }
 
 interface McpServerDefinitionProviderLike {
+  onDidChangeMcpServerDefinitions?: vscode.Event<void>;
   provideMcpServerDefinitions(token: vscode.CancellationToken): Promise<unknown[]> | unknown[];
   resolveMcpServerDefinition?(server: unknown, token: vscode.CancellationToken): Promise<unknown> | unknown;
 }
@@ -1133,7 +1134,9 @@ export function registerAgentTools(
       return serverPromise;
     };
 
+    const didChangeEmitter = new vscode.EventEmitter<void>();
     const providerDisp = registerMcp.call(runtime.lm, OPENPS_MCP_PROVIDER_ID, {
+      onDidChangeMcpServerDefinitions: didChangeEmitter.event,
       async provideMcpServerDefinitions(): Promise<unknown[]> {
         if (disposed) return [];
         const server = await ensureServer();
@@ -1152,6 +1155,7 @@ export function registerAgentTools(
     });
 
     disposables.push(
+      didChangeEmitter,
       new vscode.Disposable(() => {
         disposed = true;
         providerDisp.dispose();
